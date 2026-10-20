@@ -33,7 +33,8 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
     from oscar_ascend.rotations import (rotation_artifact_path,calibration_cache_identity,
         build_hadamard_artifact,load_artifact,save_artifact,validate_artifact,load_active_artifact)
     from oscar_ascend.rotation_calibration import (OFFICIAL_COMMIT,K_FILENAME,V_FILENAME,
-        fit_checkpoint_pair,checkpoint_pair_artifact,publish_checkpoint_pair,verified_pair_files)
+        fit_checkpoint_pair,checkpoint_pair_artifact,publish_checkpoint_pair,verified_pair_files,
+        clip_impact_summary)
     import torch
     layers,dim,fingerprint=model_geometry(Path(config["model"]))
     method=config.get("rotation_method","qqt_sst")
@@ -64,10 +65,21 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
         # Never replace a malformed explicit artifact or reuse old Hadamard.
         if not (destination.parent/'.oscar.complete.json').exists():
             raise ValueError('official calibrated K/V pair manifest required; a data-free or standalone cache is not accepted')
-        load_active_artifact(config,path=destination,device=device,testing=testing,
+        reused=load_active_artifact(config,path=destination,device=device,testing=testing,
             layer_names=layers,head_dim=dim,model_fingerprint=fingerprint)
+        clip=reused.get('calibration',{}).get('clip_impact')
+        summary=clip_impact_summary(clip) if clip is not None else None
+        if summary is None:
+            # recipe v3 sidecar missing: the cache predates clip diagnostics.
+            sidecar=destination.parent/'clip-impact.json'
+            if sidecar.is_file():
+                summary=clip_impact_summary(json.loads(sidecar.read_text()))
+        if summary is not None:
+            print(json.dumps({'rotation_clip_impact':summary,'source':'reused_pair',
+                'sidecar':str(destination.parent/'clip-impact.json')}),flush=True)
         return {"artifact":str(destination),"source":"official_qqt_sst_cache","calibrated":True,
-            "model_fingerprint":fingerprint,"quality_acceptance":"not_run","reused":True}
+            "model_fingerprint":fingerprint,"quality_acceptance":"not_run","reused":True,
+            "clip_impact":summary}
     destination.parent.mkdir(parents=True,exist_ok=True)
     if import_pair is not None:
         kpath,vpath=map(lambda p:Path(p).expanduser().resolve(),import_pair)
@@ -98,12 +110,15 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
             raise ValueError('captured rank payload changed after native completion')
         ranks=[torch.load(Path(p),map_location='cpu',weights_only=True) for p in capture['rank_paths']]
         model=json.loads((Path(config['model'])/'config.json').read_text());model=model.get('text_config',model)
+        # Diagnosis for the BF16/W8A8 accuracy gap: measure what the fixed
+        # serving clip ratios remove from these actual native activations.
+        clip_ratios=(float(config.get('k_clip_ratio',0.96)),float(config.get('v_clip_ratio',0.92)))
         kstate,vstate=fit_checkpoint_pair(ranks,layer_names=layers,head_dim=dim,
             model_path=config['model'],model_fingerprint=fingerprint,
             global_q_heads=model['num_attention_heads'],global_kv_heads=model['num_key_value_heads'],
             tp_size=config['tensor_parallel_size'],prompt_sha256=capture['prompt_sha256'],
             max_tokens=profile['max_tokens'],calibration_profile=profile,
-            model_revision=config.get('revision'),testing=testing)
+            model_revision=config.get('revision'),testing=testing,clip_ratios=clip_ratios)
         if kstate['calibration']['tokens']!=capture['token_count']:raise ValueError('captured prompt row budget differs')
         artifact=checkpoint_pair_artifact(kstate,vstate,layer_names=layers,head_dim=dim,
             model_fingerprint=fingerprint,calibration_profile=profile,testing=testing)
@@ -114,10 +129,19 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
     publish_checkpoint_pair(kstate,vstate,destination.parent,artifact=artifact,artifact_name=destination.name)
     # Read under the same pair lock and validate the published generation.
     _,_,published=verified_pair_files(destination.parent,artifact_name=destination.name);validate(published)
+    clip=published.get('calibration',{}).get('clip_impact')
+    if clip is not None:
+        # Full per-layer report stays on disk next to the pair; the terminal
+        # keeps one compact line for the accuracy-gap attribution.
+        (destination.parent/'clip-impact.json').write_text(json.dumps(clip,sort_keys=True,indent=2))
+        summary=clip_impact_summary(clip)
+        print(json.dumps({'rotation_clip_impact':summary,
+            'sidecar':str(destination.parent/'clip-impact.json')}),flush=True)
     return {"artifact":str(destination),"k_rotation":str(destination.parent/K_FILENAME),
         "v_rotation":str(destination.parent/V_FILENAME),"source":source,"calibrated":True,
         "model_fingerprint":fingerprint,"full_layers":layers,"accumulator_dtype":"float64",
         "statistics_device":"cpu_offline","model_forward_device":"npu" if not testing else "cpu_test",
+        "clip_impact":clip_impact_summary(clip) if clip is not None else None,
         "quality_acceptance":"not_run","draft_layer":"explicit_identity_not_sampled","reused":False}
 
 

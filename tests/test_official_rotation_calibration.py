@@ -373,3 +373,52 @@ def test_prepare_rejects_capture_from_unbound_or_different_state_precision(tmp_p
     with pytest.raises(ValueError,match='native sample calibration execution/profile'):
         prepare(config,output=output,capture_runner=capture,testing=True)
     assert not output.exists() and not (output.parent/'.oscar.complete.json').exists()
+
+
+def test_fit_with_clip_ratios_reports_bounded_per_layer_impact():
+    states=rank_states()
+    k,v=fitted(states,calibration_profile=profile())
+    without=k['calibration'].get('clip_impact')
+    assert without is None  # diagnostics stay opt-in; serving math untouched
+    k2,v2=fit_checkpoint_pair(states,layer_names=[NAME],head_dim=8,model_path='/model',
+        model_fingerprint='model',global_q_heads=4,global_kv_heads=2,tp_size=2,
+        prompt_sha256='prompt',max_tokens=profile()['max_tokens'],
+        calibration_profile=profile(),testing=True,clip_ratios=(0.96,0.92))
+    report=k2['calibration']['clip_impact']
+    assert v2['calibration']['clip_impact']==report
+    layer=report['layers'][3]
+    for kind,ratio in (('k',0.96),('v',0.92)):
+        entry=layer[kind]
+        assert entry['clip_ratio']==ratio and entry['rows']>0
+        for field in ('removed_abs_fraction','row_removed_fraction_mean',
+                      'row_removed_fraction_p90','row_removed_fraction_max'):
+            assert 0.0<=entry[field]<=1.0
+        assert 0.0<entry['threshold_over_rowmax_min']<=entry['threshold_over_rowmax_mean']<=1.0
+    aggregate=report['aggregate']
+    assert aggregate['layers']==1 and aggregate['worst_k_layer']==3
+    assert 0.0<=aggregate['k_removed_abs_fraction_mean']<=1.0
+
+
+def test_prepare_writes_clip_impact_sidecar_and_prints_summary(tmp_path,capsys):
+    config=model(tmp_path);_,_,fp=model_geometry(tmp_path);calls=[]
+    def capture(_config,directory):
+        calls.append('native-capture');paths=[]
+        for rank in rank_states(fp,n=13):
+            path=directory/f'rank{rank["rank"]}.pt';torch.save(rank,path);paths.append(str(path))
+        return {'status':'native_post_rope_capture_complete','model_fingerprint':fp,
+            'layer_ids':[3],'prompt_sha256':'prompt','token_count':13,'rank_paths':paths,
+            'calibration_profile':calibration_cache_identity(config,fp)}
+    output=tmp_path/'generated/calibrated.pt'
+    first=prepare(config,output=output,capture_runner=capture,testing=True)
+    sidecar=output.parent/'clip-impact.json'
+    assert sidecar.is_file()
+    report=json.loads(sidecar.read_text())
+    assert report['aggregate']['layers']==1
+    assert first['clip_impact']==report['aggregate']
+    printed=capsys.readouterr().out
+    assert 'rotation_clip_impact' in printed
+    # A reused v3 pair surfaces the same summary without resampling.
+    second=prepare(config,output=output,
+                   capture_runner=lambda *_:pytest.fail('cache resampled'),testing=True)
+    assert second['reused'] is True and second['clip_impact'] is not None
+    assert 'rotation_clip_impact' in capsys.readouterr().out

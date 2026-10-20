@@ -25,9 +25,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 FORMAT_VERSION = 1
 # Version the local sampling recipe independently of the pinned upstream math.
-# v2 binds actual native BF16 GDN state and the authenticated capture/pair
-# execution profile; it does not change the serving or sampling state dtype.
-CALIBRATION_RECIPE_VERSION = 2
+# v2 bound actual native BF16 GDN state and the authenticated capture/pair
+# execution profile. v3 adds the offline per-layer clip-impact report to the
+# fitted pair (diagnostics only); the sampling protocol and rotation math are
+# unchanged, so v3 regeneration is required to obtain the report.
+CALIBRATION_RECIPE_VERSION = 3
 PR_FINGERPRINT = "57286d5d2cb08c3dcd8c17bb59e132d6985e6796"
 ORTHOGONALITY_ATOL = 5e-4
 EIGEN_RESIDUAL_RTOL = 5e-4

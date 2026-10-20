@@ -182,7 +182,15 @@ def _patch_runner(module: ModuleType) -> None:
             # Attention constructors load rotations inside original(), so the
             # model identity must agree before entering native model loading.
             from .integration.model_identity import validate_runner_model_identity
-            validate_runner_model_identity(provider.config, runner)
+            identity = validate_runner_model_identity(provider.config, runner)
+            # Accuracy attribution evidence: one line per TP worker records
+            # the exact validated model/quantization behind every rotation.
+            print("[oscar] MODEL_IDENTITY device=" + str(getattr(runner, "device", "unknown")) +
+                  " " + json.dumps(identity, sort_keys=True, separators=(",", ":")), flush=True)
+            try:
+                provider._oscar_model_identity = dict(identity)
+            except (AttributeError, TypeError):
+                pass
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):
                 provider.seal_request_windows(runner)

@@ -123,9 +123,111 @@ def local_covariance_sums(payload,*,testing=False):
     return sums
 
 
+CLIP_ROW_CHUNK=4096
+
+
+def _clip_state():
+    return {'rows':0,'removed':0.0,'total':0.0,'fractions':[],'spans':[]}
+
+
+def _clip_row_stream(rows,ratio,torch,state):
+    """Per-row absolute-quantile clamp measured offline in FP64.
+
+    Mirrors the serving store contract (per token/head row) for diagnosis
+    only; no serving path, kernel or tolerance reads these numbers. Rows are
+    streamed in chunks so peak memory stays bounded by one chunk.
+    """
+    absrows=rows.abs()
+    threshold=torch.quantile(absrows,ratio,dim=-1,keepdim=True)
+    clamped=absrows.clamp(max=threshold)
+    row_total=absrows.sum(dim=-1);row_removed=row_total-clamped.sum(dim=-1)
+    empty=row_total<=0;safe=row_total.clone();safe[empty]=1.0
+    fraction=row_removed/safe;fraction[empty]=0.0
+    span=threshold.squeeze(-1)/absrows.max(dim=-1).values.clamp_min(1e-30)
+    state['rows']+=int(rows.shape[0])
+    state['removed']+=float(row_removed.sum());state['total']+=float(row_total.sum())
+    state['fractions'].append(fraction);state['spans'].append(span)
+
+
+def _clip_state_finish(state,ratio,torch):
+    fractions=torch.cat(state['fractions']) if state['fractions'] else torch.zeros(0)
+    spans=torch.cat(state['spans']) if state['spans'] else torch.zeros(0)
+    rows=state['rows'];total=state['total'] if state['total']>0 else 1.0
+    return {'rows':rows,'clip_ratio':float(ratio),
+        'removed_abs_fraction':state['removed']/total,
+        'row_removed_fraction_mean':float(fractions.mean()) if rows else 0.0,
+        'row_removed_fraction_p90':float(torch.quantile(fractions,0.9)) if rows else 0.0,
+        'row_removed_fraction_max':float(fractions.max()) if rows else 0.0,
+        'threshold_over_rowmax_mean':float(spans.mean()) if rows else 0.0,
+        'threshold_over_rowmax_min':float(spans.min()) if rows else 0.0}
+
+
+def clip_impact_report(rank_payloads,layer_ids,matrices,head_dim,clip_ratios,*,testing=False):
+    """Measure what the fixed serving clip ratios remove from the actual
+    captured native activations after rotation, per FULL layer.
+
+    The rotated rows and per-row quantile clamp reproduce the store-side
+    order (K@Rk, V@Rv) so the numbers are directly comparable between
+    quantization configurations; this never executes in serving.
+    """
+    torch=_torch();k_ratio,v_ratio=clip_ratios
+    if not (0<k_ratio<1 and 0<v_ratio<1):raise ValueError('clip ratios must be fractions in (0,1)')
+    ids=list(layer_ids);count=len(ids)
+    stats={int(i):(_clip_state(),_clip_state(),{'k_sum':0.0,'k_max':0.0,'k_n':0,'v_sum':0.0,'v_max':0.0,'v_n':0}) for i in ids}
+    for rank in sorted(rank_payloads,key=lambda x:x['rank']):
+        for index,layer in enumerate(ids):
+            data=rank['layers'][layer]
+            k_state,v_state,activation=stats[layer]
+            k=data['k'].to(torch.float64).reshape(-1,head_dim)
+            v=data['v'].to(torch.float64).reshape(-1,head_dim)
+            rk=matrices[index].to(torch.float64);rv=matrices[count+index].to(torch.float64)
+            for start in range(0,k.shape[0],CLIP_ROW_CHUNK):
+                stop=min(start+CLIP_ROW_CHUNK,k.shape[0])
+                _clip_row_stream(k[start:stop]@rk,k_ratio,torch,k_state)
+                _clip_row_stream(v[start:stop]@rv,v_ratio,torch,v_state)
+            ka=k.abs();va=v.abs()
+            activation['k_sum']+=float(ka.sum());activation['k_max']=max(activation['k_max'],float(ka.max()));activation['k_n']+=ka.numel()
+            activation['v_sum']+=float(va.sum());activation['v_max']=max(activation['v_max'],float(va.max()));activation['v_n']+=va.numel()
+    layers={}
+    for layer in ids:
+        k_state,v_state,activation=stats[layer]
+        layers[layer]={'k':_clip_state_finish(k_state,k_ratio,torch),
+                       'v':_clip_state_finish(v_state,v_ratio,torch),
+                       'activation_abs':{'k_mean':activation['k_sum']/max(activation['k_n'],1),
+                                         'k_max':activation['k_max'],
+                                         'v_mean':activation['v_sum']/max(activation['v_n'],1),
+                                         'v_max':activation['v_max']}}
+    return _with_clip_aggregate(layers)
+
+
+def _with_clip_aggregate(layers):
+    def field(kind,name):return [layers[layer][kind][name] for layer in sorted(layers)]
+    worst_k=max(sorted(layers),key=lambda l:layers[l]['k']['removed_abs_fraction'])
+    worst_v=max(sorted(layers),key=lambda l:layers[l]['v']['removed_abs_fraction'])
+    aggregate={'layers':len(layers),
+        'k_removed_abs_fraction_mean':sum(field('k','removed_abs_fraction'))/len(layers),
+        'v_removed_abs_fraction_mean':sum(field('v','removed_abs_fraction'))/len(layers),
+        'k_row_removed_fraction_max':max(field('k','row_removed_fraction_max')),
+        'v_row_removed_fraction_max':max(field('v','row_removed_fraction_max')),
+        'worst_k_layer':int(worst_k),'worst_k_removed_abs_fraction':layers[worst_k]['k']['removed_abs_fraction'],
+        'worst_v_layer':int(worst_v),'worst_v_removed_abs_fraction':layers[worst_v]['v']['removed_abs_fraction'],
+        'k_activation_abs_max':max(layers[l]['activation_abs']['k_max'] for l in layers),
+        'v_activation_abs_max':max(layers[l]['activation_abs']['v_max'] for l in layers)}
+    return {'aggregate':aggregate,'layers':layers}
+
+
+def clip_impact_summary(report):
+    """One small line for the terminal; full detail stays in the sidecar."""
+    if not isinstance(report,Mapping) or 'aggregate' not in report:return None
+    a=report['aggregate']
+    return {name:a[name] for name in ('layers','k_removed_abs_fraction_mean','v_removed_abs_fraction_mean',
+        'k_row_removed_fraction_max','v_row_removed_fraction_max','worst_k_layer','worst_k_removed_abs_fraction',
+        'worst_v_layer','worst_v_removed_abs_fraction','k_activation_abs_max','v_activation_abs_max')}
+
+
 def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fingerprint,
                         global_q_heads,global_kv_heads,tp_size,prompt_sha256,max_tokens,
-                        calibration_profile,model_revision=None,testing=False):
+                        calibration_profile,model_revision=None,testing=False,clip_ratios=None):
     from .rotations import _names
     torch=_torch();names=_names(layer_names);ids=[int(name.split('.')[2]) for name in names]
     profile=_validated_calibration_profile(calibration_profile,model_fingerprint)
@@ -162,12 +264,21 @@ def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fi
         order=torch.argsort(e,descending=True);perm=torch.empty(head_dim,dtype=torch.long,device='cpu');perm[br]=order
         matrices.append(u@h@torch.eye(head_dim,dtype=torch.float64,device='cpu')[:,perm])
     matrices=torch.stack(matrices).float().contiguous();generation=uuid.uuid4().hex
+    clip_report=None
+    if clip_ratios is not None:
+        if (not isinstance(clip_ratios,(tuple,list)) or len(clip_ratios)!=2):
+            raise ValueError('clip_ratios must be a (k,v) pair of fractions in (0,1)')
+        clip_report=clip_impact_report(rank_payloads,ids,matrices,head_dim,
+                                       (float(clip_ratios[0]),float(clip_ratios[1])),testing=testing)
     meta={'generation_id':generation,'model_path':str(model_path),'model_revision':model_revision,
         'model_fingerprint':model_fingerprint,'prompt_sha256':prompt_sha256,'tokens':tokens,
         'max_tokens':max_tokens,'global_q_heads':global_q_heads,'global_kv_heads':global_kv_heads,
         'tp_size':tp_size,'post_rope':True,'accumulator_dtype':'float64','created_at_unix':time.time(),
         'statistics_device':'cpu_offline','model_forward_device':'npu' if not testing else 'cpu_test',
         'official_commit':OFFICIAL_COMMIT,'test_only':testing,'calibration_profile':profile}
+    if clip_report is not None:
+        # Same dict object on both checkpoints so pair equality checks pass.
+        meta['clip_impact']=clip_report;meta['clip_ratios']=tuple(float(r) for r in clip_ratios)
     def checkpoint(index,objective):
         return {'format_version':1,'objective':objective,'source_grouping':'layer','calibration':dict(meta),
             'layers':{layer:{'layer_id':layer,'rotation':matrices[index*len(ids)+i],

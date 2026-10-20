@@ -123,6 +123,54 @@ def main(argv=None) -> int:
     return _run_service(config, args.config, command, native=args.native)
 
 
+def _launch_diagnostics(config: dict) -> dict:
+    """Host-only snapshot of every numeric input to model quality.
+
+    Accuracy attribution (BF16 vs W8A8 OSCAR gap) needs the exact clip
+    ratios, window sizes, model geometry and sampling defaults that were
+    active. Only config metadata files are read; no torch/native import.
+    """
+    import hashlib
+    model = Path(config["model"]).expanduser()
+
+    def sha(name):
+        path = model / name
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+    geometry = {"error": "config.json unavailable"}
+    try:
+        raw = json.loads((model / "config.json").read_text())
+        text = raw.get("text_config", raw)
+        kinds = text.get("layer_types") or []
+        geometry = {"total_layers": text.get("num_hidden_layers"),
+                    "full_attention_layers": sum(1 for kind in kinds if kind == "full_attention"),
+                    "head_dim": text.get("head_dim"),
+                    "num_attention_heads": text.get("num_attention_heads"),
+                    "num_key_value_heads": text.get("num_key_value_heads")}
+    except (OSError, ValueError):
+        pass
+    generation = None
+    try:
+        generation = json.loads((model / "generation_config.json").read_text())
+    except (OSError, ValueError):
+        pass
+    return {"model": str(model.resolve()),
+            "served_model_name": config.get("served_model_name"),
+            "quantization": config.get("quantization"), "dtype": config.get("dtype"),
+            "numeric": {"k_clip_ratio": config.get("k_clip_ratio", 0.96),
+                        "v_clip_ratio": config.get("v_clip_ratio", 0.92),
+                        "sink_tokens": config.get("sink_tokens"),
+                        "recent_tokens": config.get("recent_tokens"),
+                        "rotation_method": config.get("rotation_method", "qqt_sst"),
+                        "rotation_calibration_tokens": config.get("rotation_calibration_tokens", 30000),
+                        "mamba_cache_dtypes": resolve_mamba_cache_dtypes(config)},
+            "geometry": geometry,
+            "generation_config": generation, "generation_config_sha256": sha("generation_config.json"),
+            "tokenizer_config_sha256": sha("tokenizer_config.json"),
+            "chat_template_sha256": sha("chat_template.jinja"),
+            "tokenizer_sha256": sha("tokenizer.json")}
+
+
 def _run_service(config: dict, config_path: Path, command: list[str], *, native: bool) -> int:
     env = target_env(config)
     # Outer AOT lookup precedes the inner backend hash. Bind both namespaces
@@ -130,6 +178,19 @@ def _run_service(config: dict, config_path: Path, command: list[str], *, native:
     from .compile_cache import select_compile_cache
     cache = select_compile_cache(config, native=native, env=env)
     print("[oscar] COMPILE_CACHE " + json.dumps(cache, separators=(",", ":")), flush=True)
+    # Accuracy attribution evidence: one terminal line plus a persisted file.
+    diagnostics = _launch_diagnostics(config)
+    print("[oscar] LAUNCH_NUMERIC " + json.dumps(diagnostics, sort_keys=True,
+                                                 separators=(",", ":")), flush=True)
+    try:
+        target = Path(os.environ.get("OSCAR_TARGET_CONFIG", config_path.resolve()))
+        directory = target.parent if target.name == "effective-target.json" else ROOT / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        record = directory / "oscar-launch-diagnostics.json"
+        record.write_text(json.dumps(diagnostics, sort_keys=True, indent=2) + "\n")
+        print(f"[oscar] LAUNCH_DIAGNOSTICS_FILE path={record}", flush=True)
+    except OSError as error:
+        print(f"[oscar] LAUNCH_DIAGNOSTICS_FILE unavailable: {error}", flush=True)
     if "OSCAR_PASSIVE_TIMING_CONTROL" not in env:
         os.environ.pop("OSCAR_PASSIVE_TIMING_CONTROL",None)
     os.environ.update(env)

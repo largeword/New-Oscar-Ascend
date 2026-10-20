@@ -737,6 +737,47 @@ class AscendRuntimeProvider:
         runner.hybrid_with_attn_and_mamba = True
         return raw
 
+    def _log_rotation_identity(self, artifact, layers, dim, fingerprint, device):
+        """Record which validated rotation pair this service actually runs.
+
+        Accuracy attribution evidence only: one terminal line per TP worker
+        plus a best-effort JSON file beside the effective target config.
+        Never raises into serving and reads no device state.
+        """
+        import hashlib
+        from .rotations import rotation_artifact_path
+        path = rotation_artifact_path(self.config, fingerprint)
+        try:
+            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            digest = None
+        calibration = artifact.get("calibration", {}) or {}
+        record = {"device": str(device), "head_dim": dim, "layers": len(layers),
+                  "model_fingerprint": fingerprint, "artifact": str(path),
+                  "artifact_sha256": digest, "calibrated": artifact.get("calibrated"),
+                  "objective": artifact.get("objective"),
+                  "generation_id": calibration.get("generation_id"),
+                  "calibration_tokens": calibration.get("tokens"),
+                  "prompt_sha256": calibration.get("prompt_sha256"),
+                  "official_commit": calibration.get("official_commit"),
+                  "calibration_profile": artifact.get("calibration_profile"),
+                  "clip_ratios": calibration.get("clip_ratios"),
+                  "k_clip_ratio": self.config.get("k_clip_ratio", 0.96),
+                  "v_clip_ratio": self.config.get("v_clip_ratio", 0.92),
+                  "bf16_attention": bool(self.config.get("experimental_bf16_attention", False)),
+                  "model_identity": getattr(self, "_oscar_model_identity", None)}
+        print("[oscar] ROTATION_ARTIFACT " + json.dumps(record, sort_keys=True,
+                                                        separators=(",", ":")), flush=True)
+        try:
+            target = Path(os.environ.get("OSCAR_TARGET_CONFIG", ""))
+            directory = target.parent if target.name == "effective-target.json" else None
+            if directory is not None:
+                index = str(device).rsplit(":", 1)[-1] or "0"
+                (directory / f"oscar-runtime-{index}.json").write_text(
+                    json.dumps(record, sort_keys=True, indent=2) + "\n")
+        except (OSError, ValueError):
+            pass
+
     def _prepare_rotations(self, dim, device):
         import torch
         if self.config.get("experimental_bf16_attention", False) and dim != 256:
@@ -752,6 +793,7 @@ class AscendRuntimeProvider:
         artifact = load_active_artifact(self.config, layer_names=target, head_dim=dim,
                                        model_fingerprint=fingerprint, device=device)
         prepared = prepare_device_rotations(artifact, device=device)
+        self._log_rotation_identity(artifact, target, dim, fingerprint, device)
         identity = torch.eye(dim, device=device, dtype=torch.float32)
         prepared[None] = DeviceRotation(identity, identity, identity, False)
         if self.config.get("experimental_bf16_attention", False):
