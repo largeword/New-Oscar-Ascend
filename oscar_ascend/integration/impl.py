@@ -323,6 +323,15 @@ class OscarAttentionImpl(AttentionImpl):
                              [("attention", statuses), ("rotate", workspace.rotate_status[:n]),
                               ("merge", workspace.merge_status[:n]), ("store", workspace.store_status[:n])],
                              capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
+        # #148/#157: explicit accuracy diagnosis only, after the unchanged
+        # guard. No capture/replay reads or production history restoration.
+        if os.environ.get("OSCAR_ACCURACY_TRACE_DIR"):
+            from ..accuracy_trace import snapshot
+            snapshot(self.provider, state, layer.layer_name, attn_metadata,
+                     q, k, v, output, slots, positions, route=cv_name,
+                     mode=mode_args[0] if mode_args else None,
+                     source_splits=source_splits, partial=partial,
+                     partial_lse=partial_lse, query_rotated=qr, attention_scale=self.scale)
         emit_once("attention_dispatched", key=(layer.layer_name, n, attn_metadata.max_query_len),
                   layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
                   max_query_len=attn_metadata.max_query_len,

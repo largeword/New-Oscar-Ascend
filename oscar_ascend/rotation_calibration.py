@@ -4,6 +4,8 @@ Archive G19/G20/G23/#23-25/#86/#96/#97/#111: one aligned observation,
 complete FULL-layer coverage, finite FP64 statistics, separate draft identity.
 #86/#97/#165/#166: imported/cached pairs must identify the actual model and
 native sampling recipe, including both effective GDN state dtypes.
+#111/#148: clip diagnostics use declared BF16 serving arithmetic; synthetic
+or offline diagnostic agreement is not NPU or model-quality acceptance.
 Implements the requested official FP64 offline fitting; serving stays NPU.
 Model forwards remain NPU-only. No Q/K/V is replayed to estimate a second pass.
 Primary: FutureMLS-Lab/OSCAR sglang-rebase oscar_calibration.py, observe,
@@ -124,6 +126,8 @@ def local_covariance_sums(payload,*,testing=False):
 
 
 CLIP_ROW_CHUNK=4096
+CLIP_DIAGNOSTIC_VERSION=2
+CLIP_DIAGNOSTIC_MATH='bf16_operands_fp32_dot_bf16_output_discrete_clip_cpu'
 
 
 def _clip_state():
@@ -131,14 +135,18 @@ def _clip_state():
 
 
 def _clip_row_stream(rows,ratio,torch,state):
-    """Per-row absolute-quantile clamp measured offline in FP64.
+    """Discrete serving clamp, with only diagnostic totals accumulated in FP64.
 
     Mirrors the serving store contract (per token/head row) for diagnosis
     only; no serving path, kernel or tolerance reads these numbers. Rows are
     streamed in chunks so peak memory stays bounded by one chunk.
     """
-    absrows=rows.abs()
-    threshold=torch.quantile(absrows,ratio,dim=-1,keepdim=True)
+    absrows=rows.to(torch.float64).abs()
+    # store_aligned_int2.cpp and acceptance_aligned_bf16.json use index
+    # floor(ratio*D), not quantile's interpolated ratio*(D-1). Zero disables.
+    index=min(int(ratio*rows.shape[-1]),rows.shape[-1]-1)
+    threshold=(absrows.sort(dim=-1).values[:,index:index+1] if ratio>0
+               else absrows.max(dim=-1,keepdim=True).values)
     clamped=absrows.clamp(max=threshold)
     row_total=absrows.sum(dim=-1);row_removed=row_total-clamped.sum(dim=-1)
     empty=row_total<=0;safe=row_total.clone();safe[empty]=1.0
@@ -166,26 +174,29 @@ def clip_impact_report(rank_payloads,layer_ids,matrices,head_dim,clip_ratios,*,t
     """Measure what the fixed serving clip ratios remove from the actual
     captured native activations after rotation, per FULL layer.
 
-    The rotated rows and per-row quantile clamp reproduce the store-side
-    order (K@Rk, V@Rv) so the numbers are directly comparable between
-    quantization configurations; this never executes in serving.
+    Reproduce the declared BF16 operands, FP32 dot, BF16 result and discrete
+    store threshold. CPU dot accumulation is not a bitwise NPU replay.
+    This measures removed absolute magnitude, not squared energy, INT2 error
+    or query-weighted attention/logit error; it never executes in serving.
     """
     torch=_torch();k_ratio,v_ratio=clip_ratios
-    if not (0<k_ratio<1 and 0<v_ratio<1):raise ValueError('clip ratios must be fractions in (0,1)')
+    if not all(math.isfinite(r) and 0<=r<=1 for r in (k_ratio,v_ratio)):
+        raise ValueError('clip ratios must be finite fractions in [0,1]')
     ids=list(layer_ids);count=len(ids)
     stats={int(i):(_clip_state(),_clip_state(),{'k_sum':0.0,'k_max':0.0,'k_n':0,'v_sum':0.0,'v_max':0.0,'v_n':0}) for i in ids}
     for rank in sorted(rank_payloads,key=lambda x:x['rank']):
         for index,layer in enumerate(ids):
             data=rank['layers'][layer]
             k_state,v_state,activation=stats[layer]
-            k=data['k'].to(torch.float64).reshape(-1,head_dim)
-            v=data['v'].to(torch.float64).reshape(-1,head_dim)
-            rk=matrices[index].to(torch.float64);rv=matrices[count+index].to(torch.float64)
+            k=data['k'].to(torch.bfloat16).float().reshape(-1,head_dim)
+            v=data['v'].to(torch.bfloat16).float().reshape(-1,head_dim)
+            rk=matrices[index].to(torch.bfloat16).float()
+            rv=matrices[count+index].to(torch.bfloat16).float()
             for start in range(0,k.shape[0],CLIP_ROW_CHUNK):
                 stop=min(start+CLIP_ROW_CHUNK,k.shape[0])
-                _clip_row_stream(k[start:stop]@rk,k_ratio,torch,k_state)
-                _clip_row_stream(v[start:stop]@rv,v_ratio,torch,v_state)
-            ka=k.abs();va=v.abs()
+                _clip_row_stream((k[start:stop]@rk).to(torch.bfloat16),k_ratio,torch,k_state)
+                _clip_row_stream((v[start:stop]@rv).to(torch.bfloat16),v_ratio,torch,v_state)
+            ka=k.double().abs();va=v.double().abs()
             activation['k_sum']+=float(ka.sum());activation['k_max']=max(activation['k_max'],float(ka.max()));activation['k_n']+=ka.numel()
             activation['v_sum']+=float(va.sum());activation['v_max']=max(activation['v_max'],float(va.max()));activation['v_n']+=va.numel()
     layers={}
@@ -213,16 +224,23 @@ def _with_clip_aggregate(layers):
         'worst_v_layer':int(worst_v),'worst_v_removed_abs_fraction':layers[worst_v]['v']['removed_abs_fraction'],
         'k_activation_abs_max':max(layers[l]['activation_abs']['k_max'] for l in layers),
         'v_activation_abs_max':max(layers[l]['activation_abs']['v_max'] for l in layers)}
-    return {'aggregate':aggregate,'layers':layers}
+    return {'diagnostic_version':CLIP_DIAGNOSTIC_VERSION,
+            'diagnostic_math':CLIP_DIAGNOSTIC_MATH,
+            'aggregate':aggregate,'layers':layers}
 
 
 def clip_impact_summary(report):
     """One small line for the terminal; full detail stays in the sidecar."""
     if not isinstance(report,Mapping) or 'aggregate' not in report:return None
     a=report['aggregate']
-    return {name:a[name] for name in ('layers','k_removed_abs_fraction_mean','v_removed_abs_fraction_mean',
+    summary={name:a[name] for name in ('layers','k_removed_abs_fraction_mean','v_removed_abs_fraction_mean',
         'k_row_removed_fraction_max','v_row_removed_fraction_max','worst_k_layer','worst_k_removed_abs_fraction',
         'worst_v_layer','worst_v_removed_abs_fraction','k_activation_abs_max','v_activation_abs_max')}
+    # Preserve valid rotation caches. Old embedded reports must be identified,
+    # not relabelled as corrected or used to trigger another model capture.
+    summary['diagnostic_version']=report.get('diagnostic_version',1)
+    summary['diagnostic_math']=report.get('diagnostic_math','legacy_fp64_rotation_interpolated_quantile')
+    return summary
 
 
 def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fingerprint,
@@ -267,7 +285,7 @@ def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fi
     clip_report=None
     if clip_ratios is not None:
         if (not isinstance(clip_ratios,(tuple,list)) or len(clip_ratios)!=2):
-            raise ValueError('clip_ratios must be a (k,v) pair of fractions in (0,1)')
+            raise ValueError('clip_ratios must be a (k,v) pair of fractions in [0,1]')
         clip_report=clip_impact_report(rank_payloads,ids,matrices,head_dim,
                                        (float(clip_ratios[0]),float(clip_ratios[1])),testing=testing)
     meta={'generation_id':generation,'model_path':str(model_path),'model_revision':model_revision,

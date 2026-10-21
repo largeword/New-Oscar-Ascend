@@ -414,7 +414,8 @@ def test_prepare_writes_clip_impact_sidecar_and_prints_summary(tmp_path,capsys):
     assert sidecar.is_file()
     report=json.loads(sidecar.read_text())
     assert report['aggregate']['layers']==1
-    assert first['clip_impact']==report['aggregate']
+    from oscar_ascend.rotation_calibration import clip_impact_summary
+    assert first['clip_impact']==clip_impact_summary(report)
     printed=capsys.readouterr().out
     assert 'rotation_clip_impact' in printed
     # A reused v3 pair surfaces the same summary without resampling.
@@ -422,3 +423,44 @@ def test_prepare_writes_clip_impact_sidecar_and_prints_summary(tmp_path,capsys):
                    capture_runner=lambda *_:pytest.fail('cache resampled'),testing=True)
     assert second['reused'] is True and second['clip_impact'] is not None
     assert 'rotation_clip_impact' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('ratio', [0.0, 0.92, 0.96, 1.0])
+def test_clip_diagnostic_matches_store_integer_threshold_and_bf16_rotation(ratio):
+    # #111/#148: diagnose the declared serving arithmetic, not FP64 ideal
+    # rotations or an interpolated quantile. This is not a device replay.
+    from oscar_ascend.rotation_calibration import clip_impact_report
+    from tools.aligned_reference import rotate_bf16, clip_rows
+    gen = torch.Generator().manual_seed(2110)
+    rows = torch.randn((7, 1, 256), generator=gen).bfloat16()
+    rows[0, 0] = torch.arange(256).bfloat16()
+    rotation = torch.linalg.qr(torch.randn((256, 256), generator=gen)).Q
+    matrices = torch.stack((torch.eye(256), rotation))
+    ranks = [{'rank': 0, 'layers': {3: {'k': rows, 'v': rows}}}]
+    report = clip_impact_report(ranks, [3], matrices, 256, (ratio, ratio), testing=True)
+    for index, kind in enumerate(('k', 'v')):
+        rotated = rotate_bf16(rows.reshape(-1, 256), matrices[index])
+        before = rotated.double().abs()
+        after = clip_rows(rotated, ratio).double().abs()
+        removed = (before - after).sum(-1)
+        totals = before.sum(-1)
+        assert report['layers'][3][kind]['removed_abs_fraction'] == pytest.approx(
+            float(removed.sum() / totals.sum()), abs=1e-14)
+        assert report['layers'][3][kind]['row_removed_fraction_max'] == pytest.approx(
+            float((removed / totals).max()), abs=1e-14)
+    assert report['diagnostic_version'] == 2
+
+
+def test_clip_diagnostic_labels_cached_legacy_math_without_recalibration():
+    from oscar_ascend.rotation_calibration import clip_impact_report, clip_impact_summary
+    rows = torch.arange(256).bfloat16().reshape(1, 1, 256)
+    report = clip_impact_report(
+        [{'rank': 0, 'layers': {3: {'k': rows, 'v': rows}}}],
+        [3], torch.stack((torch.eye(256), torch.eye(256))), 256, (.96, .92), testing=True)
+    assert clip_impact_summary(report)['diagnostic_version'] == 2
+    legacy = copy.deepcopy(report)
+    legacy.pop('diagnostic_version')
+    legacy.pop('diagnostic_math')
+    summary = clip_impact_summary(legacy)
+    assert summary['diagnostic_version'] == 1
+    assert summary['diagnostic_math'] == 'legacy_fp64_rotation_interpolated_quantile'

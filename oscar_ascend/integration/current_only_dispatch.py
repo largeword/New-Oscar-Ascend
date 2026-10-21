@@ -10,6 +10,7 @@ an incorrect host zero-context proof before executing current attention.
 # the existing #142 dummy/capture and device context checks remain mandatory.
 """
 from dataclasses import replace
+import os
 
 import torch
 
@@ -116,4 +117,12 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
                          [("metadata",status.view(-1)),("rotate",empty),
                           ("merge",workspace.merge_status[:fresh].view(-1)),
                           ("store",workspace.store_status[:fresh].view(-1))])
+    if os.environ.get("OSCAR_ACCURACY_TRACE_DIR"):
+        from ..accuracy_trace import snapshot
+        # query_input has already been reused for current_nd above. Capture
+        # the original projection slice, never that overwritten workspace.
+        snapshot(impl.provider, state, layer.layer_name, metadata,
+                 query[cut:actual], k, v, output[cut:actual], slots, positions,
+                 route="native_current_suffix", active_rows=fresh,
+                 token_offset=cut, attention_scale=impl.scale)
     return output
