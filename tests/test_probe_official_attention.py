@@ -339,3 +339,64 @@ def test_writer_gate_stores_rotated_exact_windows_and_replays_fresh_inputs():
     report=probe.writer_rotation_gate(TorchProxy(),ops,torch.device('cpu'),1)
     assert report['rotated_windows']==report['codec_bytes']=='exact'
     assert report['graph_same_addresses'] is True
+
+
+@pytest.mark.parametrize('stale_replay', [False, True])
+def test_tp2_d256_gate_checks_replayed_production_rotations(monkeypatch, stale_replay):
+    from contextlib import contextmanager
+    from oscar_ascend.integration import official_math
+    from tools.serving_variants import variant_config
+
+    class Ops(FinalCopyOps):
+        def copy_validate_bf16_query_out(self, value, slots, target, status, cores):
+            target.copy_(value)
+            status.zero_()
+
+    class Graph:
+        def __init__(self):
+            self.calls = []
+
+        def replay(self):
+            if not stale_replay:
+                for fn, args in self.calls:
+                    fn(*args)
+
+    active_graph = None
+
+    @contextmanager
+    def capture(graph, **kwargs):
+        nonlocal active_graph
+        active_graph = graph
+        try:
+            yield
+        finally:
+            active_graph = None
+
+    def record(fn):
+        def run(*args):
+            if active_graph is not None:
+                active_graph.calls.append((fn, args))
+            return fn(*args)
+        return run
+
+    for name in ('rotate_inputs', 'finalize_rounded_output'):
+        monkeypatch.setattr(official_math, name, record(getattr(official_math, name)))
+
+    class TorchProxy:
+        npu = SimpleNamespace(synchronize=lambda: None, NPUGraph=Graph, graph=capture)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    if stale_replay:
+        with pytest.raises(RuntimeError, match='signed-shift oracle'):
+            probe.tp2_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1)
+        return
+    receipt = probe.tp2_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1)
+    config = variant_config({'tensor_parallel_size': 2}, 'candidate')
+    report = candidate_receipt(config)
+    assert probe.validate_evidence(report, config) == ['tp2_grouped_rotation']
+    report['tp2_grouped_rotation'] = receipt
+    assert probe.validate_evidence(report, config) == []
+    report['tp2_grouped_rotation']['changed_input_replay'] = 'missing'
+    assert probe.validate_evidence(report, config) == ['tp2_grouped_rotation']

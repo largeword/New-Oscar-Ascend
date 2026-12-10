@@ -493,6 +493,75 @@ def runtime_precision(config):
             'dequant_modes':modes, 'acceptance_sha256':digest(ROOT / acceptance)}
 
 
+def tp2_rotation_gate(torch, ops, device, cores):
+    """Check each local head's production rotations against exact signed shifts."""
+    from types import SimpleNamespace
+    from oscar_ascend.integration.official_math import rotate_inputs, finalize_rounded_output
+
+    tokens, heads, kv_heads, dim = 4, 12, 2, 256
+    generator = torch.Generator(device='cpu').manual_seed(179)
+    cpu = [torch.randint(-32, 32, (tokens, h, dim), generator=generator).bfloat16()
+           for h in (heads, kv_heads, kv_heads, heads)]
+    q, k, v, rounded = [x.to(device).clone() for x in cpu]
+    slots = torch.arange(tokens, dtype=torch.int64, device=device)
+    lse = torch.ones((tokens, heads), dtype=torch.float32, device=device)
+    output = torch.empty_like(q)
+    workspace = SimpleNamespace(
+        geometry=SimpleNamespace(kv_heads=kv_heads, cube_cores=cores),
+        query_rot=torch.empty_like(q), query_rot_bf16=torch.empty_like(q),
+        key_rot_bf16=torch.empty_like(k), value_rot_bf16=torch.empty_like(v),
+        centered_key_bf16=torch.empty_like(k), final_lse=torch.empty_like(lse),
+        final_status=torch.empty_like(lse, dtype=torch.int32),
+        rotate_status=torch.empty_like(lse, dtype=torch.int32))
+    eye = torch.eye(dim, dtype=torch.bfloat16)
+    state = SimpleNamespace(
+        workspace=workspace,
+        rotation_k_bf16=torch.stack((eye.roll(1, 1), -eye.roll(3, 1))).to(device),
+        rotation_v_bf16=torch.stack((-eye.roll(2, 1), eye.roll(5, 1))).to(device),
+        key_mean_bf16=torch.stack((eye.new_full((dim,), 2), eye.new_full((dim,), -3))).to(device))
+
+    def execute():
+        rotate_inputs(ops, state, q, k, v, slots)
+        finalize_rounded_output(ops, state, rounded, lse, output)
+
+    def check(sign):
+        query, key, value, merged = [x * sign for x in cpu]
+        expected = (
+            torch.cat((query[:, :6].roll(1, -1), -query[:, 6:].roll(3, -1)), dim=1),
+            torch.stack(((key[:, 0] - 2).roll(1, -1), -(key[:, 1] + 3).roll(3, -1)), dim=1),
+            torch.stack((-value[:, 0].roll(2, -1), value[:, 1].roll(5, -1)), dim=1),
+            torch.cat((-merged[:, :6].roll(-2, -1), merged[:, 6:].roll(-5, -1)), dim=1))
+        actual = (workspace.query_rot, workspace.key_rot_bf16, workspace.value_rot_bf16, output)
+        for name, result, wanted in zip(('Q', 'K', 'V', 'inverse'), actual, expected):
+            if not torch.equal(result.cpu(), wanted):
+                raise RuntimeError('TP2 per-head rotation differs from signed-shift oracle: ' + name)
+        if (not torch.equal(workspace.final_lse, lse) or bool(workspace.final_status.ne(0).any())
+                or bool(workspace.rotate_status.ne(0).any())):
+            raise RuntimeError('TP2 per-head rotation changed LSE or status')
+
+    def addresses():
+        buffers = (q, k, v, rounded, slots, lse, output, state.rotation_k_bf16,
+                   state.rotation_v_bf16, state.key_mean_bf16)
+        return [x.data_ptr() for x in (*buffers, *vars(workspace).values()) if torch.is_tensor(x)]
+
+    before = addresses()
+    execute()
+    torch.npu.synchronize()
+    check(1)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode='thread_local', auto_dispatch_capture=True):
+        execute()
+    for tensor in (q, k, v, rounded):
+        tensor.neg_()
+    graph.replay()
+    torch.npu.synchronize()
+    check(-1)
+    if addresses() != before:
+        raise RuntimeError('TP2 grouped rotation graph changed addresses')
+    return {'query_heads': heads, 'kv_heads': kv_heads, 'head_dim': dim, 'eager': 'passed',
+            'changed_input_replay': 'passed', 'stable_addresses': True}
+
+
 def validate_evidence(report, config=None):
     from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
     operators = operators_for_config(config)
@@ -501,6 +570,10 @@ def validate_evidence(report, config=None):
                 'error_domain': 'passed', 'graph_capture': 'passed', 'graph_replay': 'passed',
                 'performance': 'not_run_user_requested'}
     bad = [k for k, v in required.items() if report.get(k) != v]
+    if (config or {}).get('tensor_parallel_size') == 2 and report.get('tp2_grouped_rotation') != {
+            'query_heads':12, 'kv_heads':2, 'head_dim':256, 'eager':'passed',
+            'changed_input_replay':'passed', 'stable_addresses':True}:
+        bad.append('tp2_grouped_rotation')
     if config is not None and report.get('runtime_precision') != runtime_precision(config):
         bad.append('runtime_precision')
     if config is not None and report.get('attention_bundle') != {
@@ -591,6 +664,8 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         merge_parity = merge_probe()
     cores = reuse._core_count(torch, config); device = torch.device('npu:0')
     writer = writer_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores, config)
+    tp2 = (tp2_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores)
+           if config.get('tensor_parallel_size') == 2 else None)
     projection = None
     if config.get('experimental_strided_projection'):
         from .probe_strided_projection import stride_rotation_gate
@@ -615,6 +690,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),
         'probe_sha256': digest(__file__), 'artifact_signature': manifest['signature'], 'artifact_sha256': manifest['sha256'],
+        **({'tp2_grouped_rotation': tp2} if tp2 is not None else {}),
         'writer_rotation': writer, 'cases': rows, 'device_completion': 'passed', 'precision': 'passed',
         'error_domain': 'passed', 'graph_capture': 'passed', 'graph_replay': 'passed',
         'performance': 'not_run_user_requested', 'model_quality': 'not_established'}

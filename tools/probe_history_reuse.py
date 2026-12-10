@@ -25,6 +25,7 @@ import sys
 import time
 import traceback
 
+from .device_config import validate_placement
 from .phase import atomic_json
 from oscar_ascend.ops.cv_dispatch import CLUSTER4_CV_OP, FE0_CV_OP, Q1_CV_OP, select_cv_op
 
@@ -325,9 +326,13 @@ def make_fixture(torch, shape: Shape, *, on_request=None, rotation_mode="nontriv
 
 
 def _active_device(target: dict):
-    if target.get("devices") != [0, 1, 2, 3] or target.get("soc_version") != "ascend910b4":
-        raise HistoryReuseProbeError("explicit target devices 0,1,2,3 and ascend910b4 are required")
-    selection = "0,1,2,3"
+    if target.get("soc_version") != "ascend910b4":
+        raise HistoryReuseProbeError("target SOC must be ascend910b4")
+    try:
+        devices = validate_placement(target)
+    except ValueError as exc:
+        raise HistoryReuseProbeError(str(exc)) from exc
+    selection = ",".join(map(str, devices))
     inherited = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
     if inherited is not None and inherited != selection:
         raise HistoryReuseProbeError(f"physical device selection {inherited!r} differs from target")

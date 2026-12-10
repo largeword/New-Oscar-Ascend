@@ -12,6 +12,17 @@ import pytest
 from tools import probe_history_reuse as reuse
 
 
+def test_tp2_probe_respects_explicit_physical_devices(monkeypatch):
+    target = {"soc_version": "ascend910b4", "tensor_parallel_size": 2, "devices": [4, 5]}
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    reuse._active_device(target)
+    assert reuse.os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    with pytest.raises(reuse.HistoryReuseProbeError, match="differs from target"):
+        reuse._active_device({**target, "devices": [0, 1]})
+    with pytest.raises(reuse.HistoryReuseProbeError, match="requires at least"):
+        reuse._active_device({**target, "devices": [4]})
+
+
 def test_small_fixture_is_deterministic_and_uses_disjoint_physical_pages():
     torch = pytest.importorskip("torch")
     shape = reuse.Shape("small", (4, 6), (17, 65), 64, 1, 1, False)

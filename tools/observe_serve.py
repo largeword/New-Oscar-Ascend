@@ -636,7 +636,8 @@ def _stable_cv_gate(config_path: Path, config: dict, env: dict, log_dir: Path,
         raise RuntimeError(f"{family} NPU resources did not release")
     report = json.loads(output.read_text())
     manifest = validate_build_artifacts(ROOT/"build/ascendc/build_manifest.json")
-    mismatches = probe.validate_evidence(report)
+    mismatches = (probe.validate_evidence(report, config) if family == "official_attention"
+                  else probe.validate_evidence(report))
     expected = {"artifact_signature": manifest.get("signature"),
                 "artifact_sha256": manifest.get("sha256"), "source_binding": probe.source_binding()}
     if family == "bf16_attention":
@@ -757,6 +758,9 @@ def _lifecycle_precision_mismatches(report: dict, config: dict) -> list[str]:
     if type(enabled) is not bool:raise ValueError("experimental_bf16_attention must be an explicit boolean")
     reported=report.get("bf16_attention",False)
     bad=[]
+    if config.get("tensor_parallel_size") == 2 and report.get("head_geometry") != {
+            "query": 12, "kv": 2, "dim": 256}:
+        bad.append("head_geometry")
     if type(reported) is not bool or reported!=enabled:bad.append("bf16_attention")
     if enabled:
         aligned=config.get("experimental_aligned_math",False)
@@ -771,6 +775,10 @@ def _lifecycle_precision_mismatches(report: dict, config: dict) -> list[str]:
         if aligned:
             if official:
                 from .probe_official_attention import source_binding
+                from oscar_ascend.attention_options import writer_flags
+                bundle = report.get("attention_bundle", {})
+                if not isinstance(bundle, dict) or writer_flags(bundle) != writer_flags(config):
+                    bad.append("writer_flags")
             else:
                 from .probe_aligned_attention import source_binding
             if report.get('aligned_source_binding')!=source_binding():bad.append('aligned_source_binding')
