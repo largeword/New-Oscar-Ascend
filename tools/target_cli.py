@@ -123,6 +123,8 @@ def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, st
     devices = validate_placement(config)
     env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
     env["OSCAR_ENABLED"] = "1"
+    env["OSCAR_PREFILL_KV_QUANT"] = config.get("additional_config", {}).get(
+        "oscar_prefill_kv_quant", "immediate")
     plugins = [p.strip() for p in env.get("VLLM_PLUGINS", "").split(",") if p.strip()]
     # With no allowlist vLLM loads every registered plugin. Do not accidentally exclude Ascend.
     if plugins:

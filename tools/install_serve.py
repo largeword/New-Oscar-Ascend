@@ -66,7 +66,8 @@ def main(argv=None, *, serve=None, native=False) -> int:
         if args.diagnose_trap:
             config["diagnose_guard"] = True
         config = variant_config(config, "native" if native else args.variant,
-                                current_fia=selected_fia, attention_opts=args.attention_opts)
+                                current_fia=selected_fia, attention_opts=args.attention_opts,
+                                prefill_kv_quant=args.prefill_kv_quant)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.

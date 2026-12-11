@@ -1,6 +1,10 @@
 {
   "csrc/CMakeLists.txt": [
     [
+      "\\\"pack_prefill_int2_out\\\", ",
+      ""
+    ],
+    [
       "  kernels/store_aligned_int2_runs.cpp\n",
       ""
     ],
@@ -11,11 +15,31 @@
   ],
   "csrc/torch_bindings.cpp": [
     [
+      "\"pack_prefill_int2_out\", ",
+      ""
+    ],
+    [
       "\"store_aligned_int2_runs_out\", ",
       ""
     ]
   ],
   "csrc/aligned_store_bindings.cpp": [
+    [
+      "template<bool Runs, bool PackOnly=false>",
+      "template<bool Runs>"
+    ],
+    [
+      "rawKey.stride(0),rawValue.stride(0),tags.stride(0),\n        PackOnly ? 0 : sink,PackOnly ? 0 : recent,",
+      "rawKey.stride(0),rawValue.stride(0),tags.stride(0),sink,recent,"
+    ],
+    [
+      "  // Read-only window operands share the validated writer ABI. Zero sink/ring\n  // in the pack-only launch disables both window write branches.\n  m.def(\"pack_prefill_int2_out(Tensor rotated_key, Tensor rotated_value, Tensor original_key, Tensor original_value, \"\n        \"Tensor slots, Tensor positions, Tensor(a!) packed, Tensor raw_key, Tensor raw_value, Tensor raw_tags, \"\n        \"Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, \"\n        \"int recent_capacity, float k_clip, float v_clip, int flags, Tensor(f!)? counters) -> ()\");\n",
+      ""
+    ],
+    [
+      "  m.impl(\"pack_prefill_int2_out\",&StoreAlignedImpl<true,true>);\n",
+      ""
+    ],
     [
       "#include \"include/oscar_rotation_vector_init_launch.h\"\n#include \"include/oscar_aligned_store_launch.h\"\n#include \"include/oscar_aligned_store_runs_launch.h\"\n\nnamespace {\n",
       "#include \"include/oscar_rotation_vector_init_launch.h\"\n#include \"include/oscar_aligned_store_launch.h\"\n\nnamespace {\n"

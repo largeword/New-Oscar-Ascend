@@ -1451,7 +1451,8 @@ def main(argv=None) -> int:
             selected["enable_prefix_caching"] = args.enable_prefix_caching
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia)
+        config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia,
+                                prefill_kv_quant=args.prefill_kv_quant)
         diagnostic = diagnose_guard_enabled(config)
         if diagnostic and (args.variant == "native" or args.probe_only):
             parser.error("--diagnose-trap requires an OSCAR service, not native or probe-only")

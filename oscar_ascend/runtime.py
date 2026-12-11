@@ -325,6 +325,8 @@ class LayerState:
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
     attention_counters: Any = None
+    deferred_kv: Any = None
+    deferred_tracking: Any = None
 
 
 @dataclass(frozen=True)
@@ -984,6 +986,28 @@ class AscendRuntimeProvider:
                       scratch_bytes=workspace.geometry.total_bytes,
                       raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape="native")
         return views
+
+    def initialize_deferred_arena(self, runner):
+        from .integration.deferred_budget import staging_token_capacity
+        from .integration.deferred_worker import DeferredWorker
+        from .ops.loader import require_capabilities
+
+        if getattr(self, "deferred_worker", None) is not None:
+            raise OscarReadinessError("deferred BF16 arena was already initialized")
+        require_capabilities({"pack_prefill_int2_out"})
+        draft_names = [name for name in self.layers if canonical_rotation_name(name) is None]
+        self.deferred_worker = DeferredWorker(runner, self.layers,
+                                              staging_token_capacity(runner.vllm_config), draft_names)
+        self.layers.update(self.deferred_worker.layers)
+
+    def publish_deferred_step(self, runner, output):
+        self.deferred_worker.publish(output)
+
+    def finish_deferred_step(self, runner, result):
+        self.deferred_worker.finish(self, result)
+
+    def note_deferred_draft_skip(self, runner):
+        self.deferred_worker.note_draft_skip()
 
     @staticmethod
     def _attention_counters(name):

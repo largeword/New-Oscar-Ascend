@@ -92,6 +92,8 @@ def _restore_owned_scheduler(selected):
 
 
 def add_attention_options(parser, *, qualification=False):
+    parser.add_argument("--prefill-kv-quant", choices=("deferred", "immediate"),
+                        help="candidate prompt KV write policy (default: deferred)")
     parser.add_argument("--attention-opts", metavar="2,3,4|none",
                         help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
     group = parser.add_mutually_exclusive_group() if qualification else parser
@@ -103,12 +105,24 @@ def add_attention_options(parser, *, qualification=False):
 
 
 def variant_config(config: dict, variant: str | None, *, attention_opts: str | None = None,
-                   current_fia: str | None = None) -> dict:
+                   current_fia: str | None = None, prefill_kv_quant: str | None = None) -> dict:
     if not isinstance(config, dict):
         raise ValueError("target config must be an object")
     if variant not in {None, "baseline", "candidate", "native"}:
         raise ValueError(f"unknown serving variant: {variant}")
     selected = dict(config)
+    if prefill_kv_quant is not None and variant != "candidate":
+        raise ValueError("--prefill-kv-quant requires --variant candidate")
+    additional = dict(selected.get("additional_config", {}))
+    if variant == "candidate":
+        mode = prefill_kv_quant or additional.get("oscar_prefill_kv_quant", "deferred")
+        if mode not in {"deferred", "immediate"}:
+            raise ValueError("prefill KV quantization must be deferred or immediate")
+        additional["oscar_prefill_kv_quant"] = mode
+        selected["additional_config"] = additional
+    elif variant in {"native", "baseline"} and "oscar_prefill_kv_quant" in additional:
+        additional.pop("oscar_prefill_kv_quant")
+        selected["additional_config"] = additional
     if current_fia is not None:
         if variant != "candidate":
             raise ValueError("--current-fia requires --variant candidate")
@@ -276,6 +290,7 @@ def runtime_feature_summary(config: dict, variant: str | None) -> dict:
     cluster_mask = cluster_optimization_mask(config)
     return {"variant":variant,"optimizations":variant_features(config),
             "current_fia_mode": config.get("current_fia_mode"),
+            "prefill_kv_quant": config.get("additional_config", {}).get("oscar_prefill_kv_quant"),
             "cluster_optimization_mask": cluster_mask,
             **({"cluster_operators": [official_cv_operator(f"attention_cv_official_cluster{size}_out", config)
                                       for size in (4, 16)]}

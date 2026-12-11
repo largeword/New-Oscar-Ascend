@@ -3,7 +3,8 @@
 The fixture was captured from f96820f1. The 2026-10-18 user authorization changes
 model, public model name, activation dtype, weight quantization and the old
 checkpoint-specific YaRN override (official Qwen3.8 uses default RoPE).
-Every other native argument remains checked against the original fixture.
+The feature candidate additionally selects its prefill KV policy at startup.
+The explicit APC-on/off cases retain their original native settings.
 """
 import json
 from pathlib import Path
@@ -22,6 +23,10 @@ def authorized_model_arguments(argv):
     start = result.index('--quantization')
     result[start:start + 2] = ['--dtype', 'bfloat16']
     result[result.index("--hf-overrides")+1] = "{}"
+    additional = result.index('--additional-config') + 1
+    config = json.loads(result[additional])
+    config['oscar_prefill_kv_quant'] = 'deferred'
+    result[additional] = json.dumps(config, separators=(',', ':'))
     return result
 
 
@@ -29,8 +34,7 @@ def authorized_model_arguments(argv):
 @pytest.mark.parametrize('prefix', [False, True])
 def test_complete_stable_vllm_launch_is_preserved(name, entry, prefix, capsys):
     options = ['--variant', 'candidate', '--plan']
-    if prefix:
-        options.append('--enable-prefix-caching')
+    options.append('--enable-prefix-caching' if prefix else '--no-enable-prefix-caching')
     assert entry(options) == 0
     actual = json.loads(capsys.readouterr().out)
     expected = FROZEN['cases'][f'{name}_prefix_{str(prefix).lower()}']

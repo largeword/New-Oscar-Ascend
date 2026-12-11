@@ -127,6 +127,7 @@ def _patch_platform(module: ModuleType) -> None:
 def _patch_runner(module: ModuleType) -> None:
     cls = module.NPUModelRunner
     release_runner = "kernel_block_sizes" in inspect.signature(cls._reshape_kv_cache_tensors).parameters
+    deferred = os.environ.get("OSCAR_PREFILL_KV_QUANT") == "deferred"
 
     def specs(original):
         def wrapped(runner):
@@ -247,11 +248,62 @@ def _patch_runner(module: ModuleType) -> None:
             return result  # native deferred MTP corrections must survive
         return wrapped
 
+    def updated_deferred(original):
+        update = updated(original)
+        def wrapped(runner, scheduler_output):
+            result = update(runner, scheduler_output)
+            # The native COW path may replace SchedulerOutput. Keep the
+            # scheduler's original step descriptor for the deferred arena.
+            require_runtime().publish_deferred_step(runner, scheduler_output)
+            return result
+        return wrapped
+
+    if deferred:
+        if not release_runner:
+            raise OscarHookConflictError("deferred prefill KV requires the v0.30 runner")
+
+        def eager_prefill(original):
+            signature = inspect.signature(original)
+            def wrapped(runner, *args, **kwargs):
+                if getattr(runner, "_oscar_deferred_prefill_active", False):
+                    from .integration.dummy_context import is_native_dummy_run
+                    if not is_native_dummy_run():
+                        bound = signature.bind(runner, *args, **kwargs)
+                        bound.arguments["force_eager"] = True
+                        return original(*bound.args, **bound.kwargs)
+                return original(runner, *args, **kwargs)
+            return wrapped
+
+        def sampled(original):
+            def wrapped(runner, *args, **kwargs):
+                result = original(runner, *args, **kwargs)
+                if (getattr(runner, "_oscar_deferred_prefill_active", False)
+                        or getattr(runner, "_oscar_deferred_draft_skipped_current", False)):
+                    require_runtime().finish_deferred_step(runner, result)
+                return result
+            return wrapped
+
+        def draft_fits(original):
+            def wrapped(runner, metadata):
+                fits = original(runner, metadata)
+                if getattr(runner, "_oscar_deferred_skip_draft", False):
+                    fits = False
+                if not fits:
+                    from .integration.dummy_context import is_native_dummy_run
+                    provider = require_runtime()
+                    if not is_native_dummy_run() and getattr(provider, "deferred_worker", None) is not None:
+                        provider.note_deferred_draft_skip(runner)
+                return fits
+            return wrapped
+
+        _patch(cls, "_determine_batch_execution_and_padding", eager_prefill)
+        _patch(cls, "_input_fits_in_drafter", draft_fits)
+
     for name, wrapper in (("load_model", loaded), ("synchronize_input_prep", prepared),
-                          ("_update_states", updated)):
+                          ("_update_states", updated_deferred if deferred else updated)):
         if hasattr(cls, name):
             _patch(cls, name, wrapper)
-    _patch_passive_runner(module)
+    _patch_passive_runner(module, sample_hook=sampled if deferred else None)
 
 
 def request_window_runner_hooks_present(runner):
@@ -313,6 +365,9 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
             result = original(scheduler, *args, **kwargs)
             if not prefix:
                 return result
+            if os.environ.get("OSCAR_PREFILL_KV_QUANT") == "deferred":
+                from .integration.deferred_scheduler import install_instance
+                install_instance(scheduler)
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -434,7 +489,7 @@ def _patch_attention_registration(module: ModuleType) -> None:
     _patch(module.Attention, "__init__", registered)
 
 
-def _patch_passive_runner(module: ModuleType) -> None:
+def _patch_passive_runner(module: ModuleType, sample_hook=None) -> None:
     """Observe native runner boundaries without touching their arguments."""
     if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
         def internal_execute(original):
@@ -472,6 +527,8 @@ def _patch_passive_runner(module: ModuleType) -> None:
         if not _observer_requested():
             _patch(module.NPUModelRunner, "execute_model", flight_execute)
     if not _observer_requested():
+        if sample_hook is not None:
+            _patch(module.NPUModelRunner, "sample_tokens", sample_hook)
         return
     cls = module.NPUModelRunner
 
@@ -520,7 +577,8 @@ def _patch_passive_runner(module: ModuleType) -> None:
 
     _patch(cls, "execute_model", (lambda original: flight_execute(execute(original)))
            if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else execute)
-    _patch(cls, "sample_tokens", sample)
+    _patch(cls, "sample_tokens", sample if sample_hook is None else
+           lambda original: sample(sample_hook(original)))
     _patch(cls, "_model_forward", forward)
     _patch(cls, "propose_draft_token_ids", draft)
     # These CPU preparation seams exist in the pinned native runner. Observe
@@ -876,6 +934,9 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
+    if os.environ.get("OSCAR_PREFILL_KV_QUANT") == "deferred":
+        from .integration.deferred_budget import install_worker_memory_hooks
+        install_worker_memory_hooks(module, _patch)
     from .integration.current_fia_stats import install_worker_hooks
     install_worker_hooks(module, _patch)
     if os.environ.get("OSCAR_ATTENTION_RUN_ID"):
