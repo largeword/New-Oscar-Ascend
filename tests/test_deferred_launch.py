@@ -1,83 +1,97 @@
+"""Migration of saved targets and launch commands from the whole-request staging branch."""
 import json
-import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from oscar_ascend.integration.deferred_budget import (
-    install_worker_memory_hooks, staging_token_capacity, worker_reservation,
-)
+from tools import deploy, install_serve, observe_serve, target_cli
 from tools.serving_variants import variant_config
-from tools.target_cli import target_env
 
 
-def test_candidate_and_native_do_not_share_a_write_policy():
-    base = json.loads((Path(__file__).resolve().parents[1] / "configs" / "target.json").read_text())
-    deferred = variant_config(base, "candidate")
-    immediate = variant_config(deferred, "candidate", prefill_kv_quant="immediate")
-    native = variant_config(deferred, "native")
-    assert "oscar_prefill_kv_quant" not in base["additional_config"]
-    assert "oscar_prefill_kv_quant" not in native["additional_config"]
-    assert target_env(deferred, {})["OSCAR_PREFILL_KV_QUANT"] == "deferred"
-    assert target_env(immediate, {})["OSCAR_PREFILL_KV_QUANT"] == "immediate"
-    assert target_env(native, {"OSCAR_PREFILL_KV_QUANT": "deferred"})["OSCAR_PREFILL_KV_QUANT"] == "immediate"
+TARGET = Path(__file__).resolve().parents[1] / "configs/target.json"
+LEGACY_KEY = "oscar_prefill_kv_quant"
+MIGRATION = "whole-request deferred KV quantization has been removed"
 
 
-def test_tp4_reservation_counts_draft_layer_once_and_rounds_up_to_a_page():
-    model = SimpleNamespace(max_model_len=262144, get_num_attention_heads=lambda _: 6)
-    config = SimpleNamespace(model_config=model, parallel_config=object())
-    layer = SimpleNamespace(num_kv_heads=1, head_size=256, head_size_v=256)
-    raw_bytes, scratch = worker_reservation(config, [layer] * 17)
-    assert raw_bytes == 17 * 256 * (1 << 20)
-    assert scratch > 0
-    model.max_model_len += 1
-    assert staging_token_capacity(config) == 262144 + 128
+def saved_target(tmp_path, mode):
+    config = json.loads(TARGET.read_text())
+    config["additional_config"][LEGACY_KEY] = mode
+    path = tmp_path / "old-effective-target.json"
+    path.write_text(json.dumps(config))
+    return path
 
 
-def test_worker_subtracts_staging_before_native_cache_sizing(monkeypatch, capsys):
-    from oscar_ascend.integration import runtime_api
+@pytest.mark.parametrize("entry", [install_serve.main, observe_serve.main, deploy.main])
+def test_immediate_alias_preserves_candidate_argv(entry, tmp_path, capsys):
+    args = ["--plan"]
+    assert entry(args) == 0
+    default_plan = json.loads(capsys.readouterr().out)
+    path = saved_target(tmp_path, "immediate")
+    assert entry([*args, "--config", str(path), "--prefill-kv-quant", "immediate"]) == 0
+    alias_plan = json.loads(capsys.readouterr().out)
+    alias = alias_plan["vllm_argv"]
+    assert alias == default_plan["vllm_argv"]
+    assert LEGACY_KEY not in json.loads(alias[alias.index("--additional-config") + 1])
+    if entry is not deploy.main:  # Full deploy emits the runtime summary in its nested observation phase.
+        assert default_plan["runtime_selection"] == alias_plan["runtime_selection"]
+        assert alias_plan["runtime_selection"]["prefill_kv_write_timing"] == "after_layer_attention_each_step"
 
-    class FullSpec:
-        num_kv_heads = 1
-        head_size = head_size_v = 256
 
-    events = []
-    class Worker:
-        rank = 0
-        model_runner = object()
-        available_bytes = 2 << 30
-        vllm_config = SimpleNamespace(
-            additional_config={"oscar_prefill_kv_quant": "deferred"},
-            cache_config=SimpleNamespace(num_gpu_blocks_override=None),
-            model_config=SimpleNamespace(max_model_len=32768, get_num_attention_heads=lambda _: 6),
-            parallel_config=object(),
-        )
+@pytest.mark.parametrize("entry", [install_serve.main, observe_serve.main, deploy.main])
+def test_removed_cli_reports_migration_before_startup(entry, capsys):
+    with pytest.raises(SystemExit) as exc:
+        entry(["--variant", "candidate", "--prefill-kv-quant", "deferred"])
+    assert exc.value.code == 2
+    assert MIGRATION in capsys.readouterr().err
 
-        def get_kv_cache_spec(self):
-            return {"target": FullSpec(), "draft": FullSpec(), "gdn": object()}
 
-        def determine_available_memory(self):
-            return self.available_bytes
+@pytest.mark.parametrize("variant", [None, "candidate", "baseline", "native"])
+def test_saved_deferred_cannot_be_overridden(tmp_path, variant):
+    config = json.loads(saved_target(tmp_path, "deferred").read_text())
+    with pytest.raises(ValueError, match=MIGRATION):
+        variant_config(config, variant, prefill_kv_quant="immediate")
 
-        def initialize_from_config(self, cache):
-            events.append(cache)
-            return "initialized"
 
-    monkeypatch.setitem(sys.modules, "oscar_ascend.integration.specs",
-                        SimpleNamespace(OscarFullAttentionSpec=FullSpec))
-    monkeypatch.setattr(runtime_api, "require_runtime",
-                        lambda: SimpleNamespace(initialize_deferred_arena=events.append))
-    def patch(cls, name, wrapper):
-        monkeypatch.setattr(cls, name, wrapper(getattr(cls, name)))
+@pytest.mark.parametrize(("entry", "options"), [
+    (install_serve.main, []),
+    (deploy.main, ["--only", "build-ops"]),
+    (target_cli.main, []),
+    (target_cli.main, ["--print-command"]),
+])
+def test_saved_deferred_fails_before_model_or_devices(entry, options, tmp_path):
+    path = saved_target(tmp_path, "deferred")
+    args = ["--config", str(path), *options]
+    if entry is not target_cli.main:
+        args += ["--log-dir", str(tmp_path / "logs")]
+    with pytest.raises(ValueError, match=MIGRATION):
+        entry(args)
 
-    install_worker_memory_hooks(SimpleNamespace(NPUWorker=Worker), patch)
-    worker = Worker()
-    raw, scratch = worker_reservation(worker.vllm_config, [FullSpec(), FullSpec()])
-    assert worker.determine_available_memory() == worker.available_bytes - raw - scratch
-    assert f"bf16_bytes={raw}" in capsys.readouterr().out
-    assert worker.initialize_from_config("native-cache") == "initialized"
-    assert events == ["native-cache", worker.model_runner]
-    worker.available_bytes = raw + scratch
-    with pytest.raises(ValueError, match="insufficient deferred KV budget"):
-        worker.determine_available_memory()
+
+def test_live_observer_rejects_saved_deferred_at_config_phase(tmp_path):
+    path = saved_target(tmp_path, "deferred")
+    logs = tmp_path / "observe"
+    assert observe_serve.main(["--variant", "candidate", "--config", str(path), "--log-dir", str(logs)]) == 1
+    status = json.loads((logs / "status.json").read_text())
+    assert status["failed_phase"] == "config"
+    assert MIGRATION in status["error"]
+
+
+def test_saved_immediate_normalized_before_target_service(tmp_path, monkeypatch):
+    path = saved_target(tmp_path, "immediate")
+    source = json.loads(path.read_text())
+    default = json.loads(TARGET.read_text())
+
+    def check_service(config, effective, argv, *, native):
+        assert config == json.loads(effective.read_text())
+        assert LEGACY_KEY not in config["additional_config"]
+        assert argv == target_cli.serve_argv(default)
+        return 0
+
+    original_apply = target_cli.apply_model_options
+    monkeypatch.setattr(target_cli, "apply_model_options", lambda cfg, args=None, **kw: original_apply(cfg, args))
+    monkeypatch.setattr(target_cli, "_run_service", check_service)
+    assert target_cli.main(["--config", str(path)]) == 0
+    assert source == json.loads(path.read_text())
+    assert target_cli.serve_argv(source) == target_cli.serve_argv(default)
+    env = target_cli.target_env(default, {"OSCAR_PREFILL_KV_QUANT": "deferred"})
+    assert "OSCAR_PREFILL_KV_QUANT" not in env

@@ -101,14 +101,6 @@ class OscarAttentionImpl(AttentionImpl):
             raise OscarReadinessError("native slot_mapping must cover the complete padded query buffer")
         if attn_metadata.slot_mapping.dtype not in (torch.int32, torch.int64):
             raise OscarReadinessError("native slot mapping must be int32 or int64")
-        if getattr(attn_metadata, "deferred_rows", None) is not None:
-            from .deferred_attention import forward_deferred
-            invalidate_prepare_reuse(state.workspace)
-            try:
-                return forward_deferred(self, layer, state, query, key, value, kv_cache,
-                                        attn_metadata, output)
-            finally:
-                invalidate_prepare_reuse(state.workspace)
         native_current = use_native_current(attn_metadata)
         native_prefill_stage = native_current
         first_draft_suffix = (attn_metadata.is_draft and attn_metadata.draft_index == 0
@@ -366,18 +358,11 @@ class OscarAttentionImpl(AttentionImpl):
             if official_math and self.provider.config.get("experimental_skip_negative_slots"):
                 from .official_math import eager_write_extent
                 write_tokens = eager_write_extent(attn_metadata, n, native_prefill_stage)
-            staged_row = getattr(attn_metadata, "deferred_store", None)
-            if staged_row is not None:
-                from .deferred_attention import stage_rotated
-                stage_rotated(state, staged_row, attention_k, attention_v)
-                workspace.store_status[:n].copy_(~(
-                    torch.isfinite(attention_k).all(-1) & torch.isfinite(attention_v).all(-1)))
-            else:
-                store_current(ops, state, k, v, slots, positions,
-                              attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],
-                              window_map, self.provider.config,
-                              rotated_kv=(attention_k,attention_v) if official_math else None,
-                              eager_active_tokens=write_tokens)
+            store_current(ops, state, k, v, slots, positions,
+                          attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],
+                          window_map, self.provider.config,
+                          rotated_kv=(attention_k,attention_v) if official_math else None,
+                          eager_active_tokens=write_tokens)
         with phase("status_guard", layer=layer.layer_name, tokens=n,
                    requests=attn_metadata.num_reqs, **timing_fields):
             run_status_guard(ops, f"forward:{layer.layer_name}",

@@ -7,6 +7,8 @@ Historical generated whole32K/64K files are normalized without retaining an
 OSCAR scheduling override. No native default is guessed here.
 """
 
+import argparse
+
 from oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS
 
 
@@ -91,9 +93,34 @@ def _restore_owned_scheduler(selected):
         else:selected["history_token_capacity"]=saved["history_token_capacity"]
 
 
+_PREFILL_KV_KEY = "oscar_prefill_kv_quant"
+_PREFILL_KV_MIGRATION = (
+    "whole-request deferred KV quantization has been removed. "
+    "Remove --prefill-kv-quant and additional_config.oscar_prefill_kv_quant "
+    "to use the default per-layer, per-step INT2 writer. "
+    "The candidate also accepts --prefill-kv-quant immediate."
+)
+
+
+def normalize_prefill_kv_config(config: dict) -> dict:
+    """Migrate a saved immediate target without forwarding a runtime selector."""
+    additional = config.get("additional_config", {})
+    if not isinstance(additional, dict) or _PREFILL_KV_KEY not in additional:
+        return config
+    if additional[_PREFILL_KV_KEY] != "immediate":
+        raise ValueError(_PREFILL_KV_MIGRATION)
+    return {**config, "additional_config": {k: v for k, v in additional.items() if k != _PREFILL_KV_KEY}}
+
+
+def _prefill_kv_alias(value: str) -> str:
+    if value != "immediate":
+        raise argparse.ArgumentTypeError(_PREFILL_KV_MIGRATION)
+    return value
+
+
 def add_attention_options(parser, *, qualification=False):
-    parser.add_argument("--prefill-kv-quant", choices=("deferred", "immediate"),
-                        help="candidate prompt KV write policy (default: deferred)")
+    parser.add_argument("--prefill-kv-quant", type=_prefill_kv_alias, metavar="immediate",
+                        help="compatibility alias for the candidate's default per-layer, per-step INT2 writer")
     parser.add_argument("--attention-opts", metavar="2,3,4|none",
                         help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
     group = parser.add_mutually_exclusive_group() if qualification else parser
@@ -110,19 +137,11 @@ def variant_config(config: dict, variant: str | None, *, attention_opts: str | N
         raise ValueError("target config must be an object")
     if variant not in {None, "baseline", "candidate", "native"}:
         raise ValueError(f"unknown serving variant: {variant}")
-    selected = dict(config)
+    selected = dict(normalize_prefill_kv_config(config))
+    if prefill_kv_quant not in (None, "immediate"):
+        raise ValueError(_PREFILL_KV_MIGRATION)
     if prefill_kv_quant is not None and variant != "candidate":
         raise ValueError("--prefill-kv-quant requires --variant candidate")
-    additional = dict(selected.get("additional_config", {}))
-    if variant == "candidate":
-        mode = prefill_kv_quant or additional.get("oscar_prefill_kv_quant", "deferred")
-        if mode not in {"deferred", "immediate"}:
-            raise ValueError("prefill KV quantization must be deferred or immediate")
-        additional["oscar_prefill_kv_quant"] = mode
-        selected["additional_config"] = additional
-    elif variant in {"native", "baseline"} and "oscar_prefill_kv_quant" in additional:
-        additional.pop("oscar_prefill_kv_quant")
-        selected["additional_config"] = additional
     if current_fia is not None:
         if variant != "candidate":
             raise ValueError("--current-fia requires --variant candidate")
@@ -290,7 +309,7 @@ def runtime_feature_summary(config: dict, variant: str | None) -> dict:
     cluster_mask = cluster_optimization_mask(config)
     return {"variant":variant,"optimizations":variant_features(config),
             "current_fia_mode": config.get("current_fia_mode"),
-            "prefill_kv_quant": config.get("additional_config", {}).get("oscar_prefill_kv_quant"),
+            **({"prefill_kv_write_timing": "after_layer_attention_each_step"} if variant == "candidate" else {}),
             "cluster_optimization_mask": cluster_mask,
             **({"cluster_operators": [official_cv_operator(f"attention_cv_official_cluster{size}_out", config)
                                       for size in (4, 16)]}

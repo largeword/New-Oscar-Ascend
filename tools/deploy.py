@@ -203,10 +203,10 @@ def main(argv=None) -> int:
         config = json.loads(args.config.read_text())
         original_config = dict(config)
         require_model = not args.plan and args.only in {None, "prepare-rotations", "native-synthetic", "service-probe"}
-        config = apply_model_options(config, args, require_model=require_model)
         config = variant_config(config, args.variant or (None if args.only else "candidate"),
                                 attention_opts=args.attention_opts, current_fia=args.current_fia,
                                 prefill_kv_quant=args.prefill_kv_quant)
+        config = apply_model_options(config, args, require_model=require_model)
     except (OSError, ValueError) as exc:
         if not args.plan:
             (log_dir / "config.log").write_text(f"FAILED phase=config: {exc}\n")

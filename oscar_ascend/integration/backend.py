@@ -64,9 +64,6 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         self.capacity = None
         self.bindings = GraphMetadataBindings()
         provider = require_runtime()
-        self._deferred_provider = (provider if (getattr(vllm_config, "additional_config", None) or {}).get(
-            "oscar_prefill_kv_quant") == "deferred" else None)
-        self._deferred_layers = tuple(layer_names)
         self._request_window_provider = provider if getattr(provider, "request_windows_enabled", False) else None
         runtime_config = provider.config
         # #158: a missing native proposer hook must not silently bypass the
@@ -114,10 +111,6 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
                                    first_draft and self.first_draft_current_only),
                                first_draft_current_fia=(first_draft and self.first_draft_current_fia),
                                mixed_decode_split=self.mixed_decode_split)
-        if self._deferred_provider is not None:
-            worker = getattr(self._deferred_provider, "deferred_worker", None)
-            if worker is not None:
-                metadata = worker.bind(common_attn_metadata, metadata, self._deferred_layers)
         return self._bind(metadata)
 
     def build_for_graph_capture(self, common_attn_metadata, attn_state=None):

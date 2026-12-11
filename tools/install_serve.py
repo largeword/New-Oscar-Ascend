@@ -58,7 +58,6 @@ def main(argv=None, *, serve=None, native=False) -> int:
     try:
         config = json.loads(args.config.read_text())
         original_config = dict(config)
-        config = apply_model_options(config, args, require_model=not args.plan)
         if args.enable_prefix_caching is not None:
             config["enable_prefix_caching"] = args.enable_prefix_caching
         if args.native_token_budget:
@@ -68,6 +67,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
         config = variant_config(config, "native" if native else args.variant,
                                 current_fia=selected_fia, attention_opts=args.attention_opts,
                                 prefill_kv_quant=args.prefill_kv_quant)
+        config = apply_model_options(config, args, require_model=not args.plan)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.

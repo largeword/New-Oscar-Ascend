@@ -84,7 +84,7 @@ void RawView(const at::Tensor& raw,const at::Tensor& owner,int64_t blocks,int64_
       && raw.stride(0)>=Product(rows,row,"raw page elements"),name," invalid page strides");
   TORCH_CHECK(raw.stride(0)%16==0,"raw BF16 page stride must be 32-byte aligned");
 }
-template<bool Runs, bool PackOnly=false>
+template<bool Runs>
 void StoreAlignedImpl(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,
     const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,
     at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,
@@ -154,8 +154,7 @@ void StoreAlignedImpl(const at::Tensor& key,const at::Tensor& value,const at::Te
         key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),
         positions.data_ptr(),packed.data_ptr(),rawKey.data_ptr(),rawValue.data_ptr(),
         tags.data_ptr(),status.data_ptr(),n,h,d,blockTokens,blocks,offset,pageStride,
-        rawKey.stride(0),rawValue.stride(0),tags.stride(0),
-        PackOnly ? 0 : sink,PackOnly ? 0 : recent,
+        rawKey.stride(0),rawValue.stride(0),tags.stride(0),sink,recent,
         static_cast<float>(kClip),static_cast<float>(vClip),
         static_cast<int32_t>(flags)|(counters.has_value()?4:0),
         counters.has_value()?counters->data_ptr():status.data_ptr(),Cores(Product(n,h,"rows")));
@@ -201,16 +200,9 @@ TORCH_LIBRARY_FRAGMENT(oscar_ascend_ops,m) {
         "Tensor slots, Tensor positions, Tensor(a!) packed, Tensor(b!) raw_key, Tensor(c!) raw_value, Tensor(d!) raw_tags, "
         "Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, "
         "int recent_capacity, float k_clip, float v_clip, int flags, Tensor(f!)? counters) -> ()");
-  // Read-only window operands share the validated writer ABI. Zero sink/ring
-  // in the pack-only launch disables both window write branches.
-  m.def("pack_prefill_int2_out(Tensor rotated_key, Tensor rotated_value, Tensor original_key, Tensor original_value, "
-        "Tensor slots, Tensor positions, Tensor(a!) packed, Tensor raw_key, Tensor raw_value, Tensor raw_tags, "
-        "Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, "
-        "int recent_capacity, float k_clip, float v_clip, int flags, Tensor(f!)? counters) -> ()");
 }
 TORCH_LIBRARY_IMPL(oscar_ascend_ops,PrivateUse1,m) {
   m.impl("store_aligned_int2_out",&StoreAligned);
   m.impl("store_aligned_int2_runs_out",&StoreAlignedImpl<true>);
-  m.impl("pack_prefill_int2_out",&StoreAlignedImpl<true,true>);
   m.impl("copy_validate_bf16_query_out",&CopyQuery);
 }
