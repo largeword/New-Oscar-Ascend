@@ -272,7 +272,7 @@ def _preflight(config_path: Path, config: dict, env: dict, log_dir: Path,
     atomic_json(log_dir / "status.json", status)
     mode = config.get("current_fia_mode")
     if mode in ("b", "c"):
-        _phase("qualify-current-fia", current_fia_qualification_argv(config_path, mode),
+        _phase("qualify-current-fia", current_fia_qualification_argv(config_path, mode, ensure=mode == "c"),
                config=config, env=env, log_dir=log_dir, status=status)
     current = ensure_native_current_attention(config_path, config,
                 ROOT / "configs/acceptance.json", log_dir / "accuracy")

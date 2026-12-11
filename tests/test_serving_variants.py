@@ -28,7 +28,7 @@ def test_install_and_probe_plans_select_the_same_bundle(variant, enabled, capsys
         "c4_member_pipeline": enabled, "c16_l1_reuse": enabled,
         "hybrid_l1_decode": enabled, "bf16_attention": enabled, "aligned_math": enabled,
         "c16_tuned": enabled, "official_math": enabled, "whole_prefill": False}
-    assert install["probes"] == "none"
+    assert install["probes"] == ("current-fia-on-cache-miss" if enabled else "none")
     assert install["runtime_selection"]["current_fia_mode"] == ("c" if enabled else None)
 
 
@@ -45,6 +45,7 @@ def test_probe_and_service_apply_fia_and_attention_choices_independently(mode, o
     assert nested[nested.index("--current-fia") + 1] == mode
     assert nested[nested.index("--attention-opts") + 1] == opts
     assert ("qualify-current-fia" in probe["phases"]) == (mode != "v1")
+    assert direct["probes"] == ("current-fia-on-cache-miss" if mode == "c" else "none")
     assert direct["runtime_selection"] == probe["runtime_selection"]
     assert direct["runtime_selection"]["current_fia_mode"] == mode
     for number, feature in [(2, "strided_projection"), (3, "skip_negative_slots"), (4, "coalesce_history_writes")]:
@@ -118,6 +119,6 @@ def test_both_one_key_entries_enable_the_complete_candidate_without_manual_flags
     assert direct['vllm_argv'][direct['vllm_argv'].index('--max-num-batched-tokens')+1]=='16384'
     assert selected['scheduler_cls'] is None
     assert selected['devices']==[0,1,2,3] and selected['port']==8989
-    assert direct['probes']=='none'
+    assert direct['probes']=='current-fia-on-cache-miss'
     assert {'official_rotation_merge_precision_error_graph_gate','current_only_gate','first_mtp_current_gate','mixed_decode_split_gate'}<=set(observed['phases'])
     assert observed['inference_requests_generated']==0

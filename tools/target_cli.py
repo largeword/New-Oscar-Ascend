@@ -15,9 +15,13 @@ from .model_config import add_model_arguments, apply_model_options, resolve_mamb
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def current_fia_qualification_argv(config_path: Path, mode: str, *, check=False) -> list[str]:
+def current_fia_qualification_argv(config_path: Path, mode: str, *, check=False, ensure=False) -> list[str]:
     args = [sys.executable, "-m", "tools.qualify_current_fia", "--target", str(config_path), "--mode", mode]
-    return args + (["--check"] if check else [])
+    if check:
+        args.append("--check")
+    if ensure:
+        args.append("--ensure")
+    return args
 
 
 def _announce_current_fia(mode: str, cache: dict) -> None:
@@ -164,8 +168,8 @@ def _run_service(config: dict, config_path: Path, command: list[str], *, native:
         raise ValueError(f"unknown current_fia_mode: {mode}")
     if mode in ("b", "c"):
         # Keep hardware/driver inspection isolated from the pre-fork server.
-        rc = subprocess.run(current_fia_qualification_argv(config_path, mode, check=True),
-                            cwd=ROOT, env=env).returncode
+        qualification = current_fia_qualification_argv(config_path, mode, check=mode == "b", ensure=mode == "c")
+        rc = subprocess.run(qualification, cwd=ROOT, env=env).returncode
         if rc:
             return rc
     for key in THREAD_ENV:

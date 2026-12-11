@@ -1,7 +1,9 @@
 """Archive #55–69/#126/#148: serving requires matching per-card output/LSE evidence."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +72,82 @@ def test_failed_requalification_invalidates_prior_record(tmp_path, monkeypatch):
     assert json.loads(path.read_text())["status"] == "failed"
     with pytest.raises(RuntimeError, match="unsuccessful"):
         qual.qualify(target, "c", path, check=True)
+
+
+@pytest.fixture
+def qualified_target(tmp_path, monkeypatch):
+    identity = _identity()
+    target = {"devices": identity["physical_devices"], "tensor_parallel_size": 2}
+    path = tmp_path / "proof.json"
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setattr(qual, "_select_target_npu", lambda target: None)
+    monkeypatch.setattr(qual, "_identity", lambda *args: identity)
+    monkeypatch.setattr(qual, "_run_cards", lambda torch, identity: _record(identity)["cards"])
+    return target, identity, path
+
+
+def test_startup_cli_logs_device_then_cache(qualified_target, capsys, monkeypatch):
+    target, identity, path = qualified_target
+    config = path.with_name("target.json")
+    config.write_text(json.dumps(target))
+    args = ["--target", str(config), "--mode", "c", "--record", str(path), "--ensure"]
+    assert qual.main(args) == 0
+    assert "status=passed source=device" in capsys.readouterr().out
+    assert json.loads(path.read_text()) == _record(identity)
+    monkeypatch.setattr(qual, "_run_cards", lambda *args: pytest.fail("re-ran cached device cases"))
+    assert qual.main(args) == 0
+    assert "status=passed source=cache" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("invalid", ["stale", "incomplete", "interrupted", "json", "encoding", "case"])
+def test_ensure_replaces_stale_and_damaged_records(qualified_target, invalid):
+    target, identity, path = qualified_target
+    record = _record(deepcopy(identity))
+    if invalid == "stale":
+        record["identity"]["geometry"] = [12, 2, 256]
+    elif invalid == "incomplete":
+        del record["cards"]["4"]
+    elif invalid == "interrupted":
+        record = {"status": "running", "mode": "c"}
+    elif invalid == "case":
+        record["cards"]["4"]["single"] = []
+    data = {"json": b"{", "encoding": b"\xff"}.get(invalid, json.dumps(record).encode())
+    path.write_bytes(data)
+    assert qual.qualify(target, "c", path, ensure=True) == "device"
+    assert json.loads(path.read_text()) == _record(identity)
+
+
+def test_failed_automatic_device_check_can_retry(qualified_target, monkeypatch):
+    target, identity, path = qualified_target
+    def fail(torch, identity):
+        assert json.loads(path.read_text())["status"] == "running"
+        raise RuntimeError("FIA output failed the oracle")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(qual, "_run_cards", fail)
+        with pytest.raises(RuntimeError, match="failed the oracle"):
+            qual.qualify(target, "c", path, ensure=True)
+    assert json.loads(path.read_text())["status"] == "failed"
+    assert qual.qualify(target, "c", path, ensure=True) == "device"
+    assert json.loads(path.read_text()) == _record(identity)
+
+
+def test_concurrent_starts_share_one_device_run(qualified_target):
+    target, _, path = qualified_target
+    ready = Barrier(2)
+    def start():
+        ready.wait(timeout=5)
+        return qual.qualify(target, "c", path, ensure=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(start), pool.submit(start)
+        assert sorted([first.result(), second.result()]) == ["cache", "device"]
+
+
+def test_cache_io_failure_stops_validation(qualified_target, monkeypatch):
+    target, _, path = qualified_target
+    path.mkdir()
+    monkeypatch.setattr(qual, "_run_cards", lambda *args: pytest.fail("cache read error started device cases"))
+    with pytest.raises(IsADirectoryError):
+        qual.qualify(target, "c", path, ensure=True)
 
 
 @pytest.mark.parametrize("metric", ["max_output_error_ratio", "max_lse_error_ratio"])

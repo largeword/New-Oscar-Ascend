@@ -75,6 +75,32 @@ def test_plan_makes_no_requests(capsys):
     assert "managed_service_health" in plan["phases"]
 
 
+@pytest.mark.parametrize("mode", ["b", "c", "v1"])
+def test_probe_uses_cached_qualification_for_c(tmp_path, monkeypatch, mode):
+    from tools import paired_concurrency_probe
+
+    class NextGateReached(Exception):
+        pass
+
+    def next_gate(*args):
+        raise NextGateReached
+
+    commands = {}
+    monkeypatch.setattr(observe_serve, "_phase",
+                        lambda name, argv, **kwargs: commands.update({name: argv}))
+    monkeypatch.setattr(paired_concurrency_probe, "ensure_current_operators",
+                        lambda *args: {"status": "passed"})
+    monkeypatch.setattr(paired_concurrency_probe, "ensure_native_current_attention", next_gate)
+    target = tmp_path / "target.json"
+    with pytest.raises(NextGateReached):
+        observe_serve._preflight(target, {"current_fia_mode": mode}, {}, tmp_path, {}, "candidate")
+    if mode == "v1":
+        assert "qualify-current-fia" not in commands
+    else:
+        command = commands["qualify-current-fia"]
+        assert command[3:] == ["--target", str(target), "--mode", mode] + (["--ensure"] if mode == "c" else [])
+
+
 def test_candidate_gate_requires_signed_artifact_graph_and_precision(monkeypatch, tmp_path):
     from oscar_ascend.ops import loader
     config = _local_target(tmp_path)

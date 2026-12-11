@@ -1,4 +1,4 @@
-# 档案 #75/#94/#95/#116/#117/#120/#125：相位输出实时到终端、完整日志落盘、保留真实退出码；默认编译安装后直启，显式资格验证单独运行。
+# 档案 #75/#94/#95/#116/#117/#120/#125：相位输出实时到终端、完整日志落盘、保留真实退出码。方案 C 启动时复用资格记录，缺少有效记录时自动验证。
 # #148/#150：安装最新产物不等于启用优化；显式candidate将同一有效配置传给所有相位和服务。
 """Install and serve, or explicitly qualify a current-only FIA mode on the selected NPUs."""
 from __future__ import annotations
@@ -82,6 +82,8 @@ def main(argv=None, *, serve=None, native=False) -> int:
         raise
     enabled = config.get("experimental_history_reuse", False)
     variant = "native" if native else "candidate" if enabled else "baseline"
+    if not args.qualify_current_fia and config.get("current_fia_mode") == "c":
+        status["probes"] = "current-fia-on-cache-miss"
     # #128/#151/#155: explicit config flags can normalize scheduler/capacity
     # even without --variant. The command must read the same config we report.
     write_effective = (args.variant is not None or args.rear_cards or
@@ -183,7 +185,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
     if variant == "candidate":
         from oscar_ascend.attention_receipt import prepare_run
         prepare_run(log_dir, env, config)
-    terminal_line("[oscar] build complete; starting formal service in the foreground (no probes)")
+    terminal_line("[oscar] build complete; starting formal service in the foreground")
     if serve is not None:
         try:
             rc = serve(config, effective_path, env, log_dir)

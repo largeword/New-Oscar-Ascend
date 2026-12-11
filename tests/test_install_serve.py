@@ -24,7 +24,7 @@ def config_file(tmp_path, enabled=False):
 
 
 @pytest.mark.parametrize("rear_cards", [False, True])
-def test_candidate_plan_is_read_only_and_has_no_probes(tmp_path, capsys, rear_cards):
+def test_candidate_plan_is_read_only_and_qualifies_c_on_cache_miss(tmp_path, capsys, rear_cards):
     config = config_file(tmp_path)
     logs = tmp_path / "planned"
     assert install_serve.main(["--config", str(config), "--log-dir", str(logs),
@@ -40,7 +40,7 @@ def test_candidate_plan_is_read_only_and_has_no_probes(tmp_path, capsys, rear_ca
     assert plan["runtime_selection"]["max_num_batched_tokens"] == 16384
     assert plan["runtime_selection"]["scheduler_cls"] is None
     assert [name for name, _ in plan["stages"]] == list(install_serve.BUILD_PHASES)
-    assert plan["probes"] == "none" and not logs.exists()
+    assert plan["probes"] == "current-fia-on-cache-miss" and not logs.exists()
     assert plan["serve"][-1] == str(logs / "effective-target.json")
     assert plan["stages"][-1][1][-1] == plan["serve"][-1]
     assert plan["target_devices"] == ([4, 5, 6, 7] if rear_cards else [0, 1, 2, 3])
@@ -107,7 +107,7 @@ def test_all_phases_and_exec_share_selected_config_without_mutating_original(
     assert path.read_bytes() == before
     status = json.loads((logs / "status.json").read_text())
     assert status["variant"] == ("candidate" if enabled else "baseline")
-    assert status["probes"] == "none"
+    assert status["probes"] == ("current-fia-on-cache-miss" if variant != "baseline" else "none")
 
 
 def test_build_failure_preserves_rc_and_prevents_exec(monkeypatch, tmp_path):
@@ -145,8 +145,8 @@ def test_fia_qualification_only_runs_on_selected_cards_and_exits(mode, monkeypat
     assert json.loads((logs / "status.json").read_text())["status"] == "qualified"
 
 
-@pytest.mark.parametrize("mode", ["b", "c"])
-def test_fia_refuses_unqualified_service_before_importing_engine(mode, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode,flag", [("c", "--ensure"), ("b", "--check")])
+def test_fia_startup_policy_and_failure_before_engine_import(mode, flag, monkeypatch, tmp_path):
     path = config_file(tmp_path)
     config = json.loads(path.read_text())
     config["current_fia_mode"] = mode
@@ -157,7 +157,8 @@ def test_fia_refuses_unqualified_service_before_importing_engine(mode, monkeypat
         return target_cli.subprocess.CompletedProcess(command, 3)
     monkeypatch.setattr(target_cli.subprocess, "run", reject)
     assert target_cli._run_service(config, path, [], native=False) == 3
-    assert calls == [target_cli.current_fia_qualification_argv(path, mode, check=True)]
+    assert calls == [[target_cli.sys.executable, "-m", "tools.qualify_current_fia",
+                      "--target", str(path), "--mode", mode, flag]]
 
 
 def test_fia_arms_have_same_benchmark_identity_except_mode(tmp_path, capsys):

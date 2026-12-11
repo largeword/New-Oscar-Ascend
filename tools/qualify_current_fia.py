@@ -190,46 +190,66 @@ def _run_cards(torch, identity):
 
 
 def _verify(record, identity):
-    if record.get("status") != "passed" or record.get("identity") != identity:
+    if not isinstance(record, dict) or record.get("status") != "passed" or record.get("identity") != identity:
         raise RuntimeError("missing, stale, or unsuccessful qualification for this stack and target")
     runs = record.get("cards", {})
-    if set(runs) != {str(card) for card in identity["physical_devices"]}:
+    if not isinstance(runs, dict) or set(runs) != {str(card) for card in identity["physical_devices"]}:
         raise RuntimeError("incomplete per-card qualification")
     for physical, cases in runs.items():
-        if set(cases) != set(CASES):
+        if not isinstance(cases, dict) or set(cases) != set(CASES):
             raise RuntimeError(f"incomplete cases for card {physical}")
         for name, lengths in CASES.items():
             expected = "TND" if identity["mode"] == "c" else "BSND" if len(set(lengths)) == 1 else "v1"
             case = cases[name]
-            if (case.get("layout") != expected or case.get("lengths") != list(lengths)
+            if (not isinstance(case, dict) or case.get("layout") != expected or case.get("lengths") != list(lengths)
                     or case.get("checked_rows") != sum(len(_query_rows(n)) for n in lengths)
                     or any(type(case.get(key)) not in (float, int) or not 0 <= case[key] <= 1
                            for key in ("max_output_error_ratio", "max_lse_error_ratio"))):
                 raise RuntimeError(f"invalid qualification evidence for card {physical}, case {name}")
 
 
-def qualify(target, mode, path, *, check=False):
+def qualify(target, mode, path, *, check=False, ensure=False):
+    """Return 'cache' for a matching record or 'device' after successful device cases."""
+    if check and ensure:
+        raise ValueError("choose either check or ensure")
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Serialize requalification with readers. An interrupted child leaves a
-    # non-passing record, even when the previous invocation had been green.
+    # Keep cache lookup and replacement under one lock. Concurrent startups
+    # reuse the first successful result, including after an interrupted run.
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH if check else fcntl.LOCK_EX)
-        if check:
-            record = json.loads(path.read_text())
-        else:
+        validating = not (check or ensure)
+        if validating:
             atomic_json(path, {"status": "running", "mode": mode})
+        else:
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+                if check:
+                    raise
+                record = None
         try:
             _select_target_npu(target)  # Must precede torch/torch_npu device initialization.
             import torch
             import torch_npu  # noqa: F401 -- register PrivateUse1 backend
             identity = _identity(torch, target, mode)
-            if not check:
-                record = {"status": "passed", "identity": identity, "cards": _run_cards(torch, identity)}
+            if not validating:
+                try:
+                    _verify(record, identity)
+                except RuntimeError:
+                    if check:
+                        raise
+                else:
+                    return "cache"
+                atomic_json(path, {"status": "running", "mode": mode})
+                validating = True
+                print(f"[oscar] CURRENT_FIA_QUAL mode={mode} status=running source=device "
+                      f"devices={identity['physical_devices']} record={path}", flush=True)
+            record = {"status": "passed", "identity": identity, "cards": _run_cards(torch, identity)}
             _verify(record, identity)
-            if not check:
-                atomic_json(path, record)
+            atomic_json(path, record)
+            return "device"
         except Exception as exc:
-            if not check:
+            if validating:
                 atomic_json(path, {"status": "failed", "mode": mode, "error": str(exc)})
             raise
 
@@ -239,25 +259,28 @@ def main(argv=None):
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--mode", choices=("b", "c"), required=True)
     parser.add_argument("--record", type=Path)
-    parser.add_argument("--check", action="store_true", help="verify a cached device qualification")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="verify a cached device qualification")
+    action.add_argument("--ensure", action="store_true", help="reuse a matching record or run device qualification")
     args = parser.parse_args(argv)
     try:
         target = json.loads(args.target.read_text())
         path = args.record or _path_for(target, args.mode)
         if target.get("current_fia_mode", args.mode) != args.mode:
             raise ValueError("requested mode and effective config disagree")
-        qualify(target, args.mode, path, check=args.check)
+        source = qualify(target, args.mode, path, check=args.check, ensure=args.ensure)
     except Exception as exc:
         if not args.check:
             traceback.print_exc()
-        command = shlex.join(["bash", "scripts/install_serve.sh", "--variant", "candidate",
-                              "--config", str(args.target.resolve()), "--qualify-current-fia", args.mode])
-        print(f"[oscar] CURRENT_FIA_QUAL mode={args.mode} status=failed error={exc}; "
-              f"qualify with {command}",
-              file=sys.stderr, flush=True)
+        message = f"[oscar] CURRENT_FIA_QUAL mode={args.mode} status=failed error={exc}"
+        if not args.ensure:
+            command = shlex.join(["bash", "scripts/install_serve.sh", "--variant", "candidate",
+                                  "--config", str(args.target.resolve()), "--qualify-current-fia", args.mode])
+            message += f"; qualify with {command}"
+        print(message, file=sys.stderr, flush=True)
         return 1
-    print(f"[oscar] CURRENT_FIA_QUAL mode={args.mode} status=passed source="
-          f"{'cache' if args.check else 'device'} devices={_serving_cards(target)} record={path}", flush=True)
+    print(f"[oscar] CURRENT_FIA_QUAL mode={args.mode} status=passed source={source} "
+          f"devices={_serving_cards(target)} record={path}", flush=True)
     return 0
 
 
