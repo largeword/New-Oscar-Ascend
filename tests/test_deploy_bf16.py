@@ -14,12 +14,17 @@ from tools.phase import PhaseResult
 
 
 @pytest.mark.parametrize("entry", [install_serve.main, observe_serve.main, deploy.main])
-def test_every_entrypoint_uses_same_model_controls(tmp_path, capsys, entry):
+@pytest.mark.parametrize("prefix_caching", [True, False])
+def test_every_entrypoint_uses_same_model_controls(tmp_path, capsys, entry, prefix_caching):
     model = tmp_path / "original-looking-name"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
     (model / "quant_model_description.json").write_text('{"layer.weight":"W8A8"}')
-    args = ["--model", str(model), "--served-name", "chosen", "--variant", "candidate",
+    target = json.loads((install_serve.ROOT / "configs/target.json").read_text())
+    target["enable_prefix_caching"] = prefix_caching
+    config_path = tmp_path / "target.json"
+    config_path.write_text(json.dumps(target))
+    args = ["--config", str(config_path), "--model", str(model), "--served-name", "chosen", "--variant", "candidate",
             "--plan", "--log-dir", str(tmp_path / "unused")]
     assert entry(args) == 0
     plan = json.loads(capsys.readouterr().out)
@@ -29,7 +34,8 @@ def test_every_entrypoint_uses_same_model_controls(tmp_path, capsys, entry):
     assert argv[argv.index("--quantization") + 1] == "ascend"
     assert argv[argv.index("--dtype") + 1] == "bfloat16"
     assert argv[argv.index("--max-num-batched-tokens") + 1] == "16384"
-    assert "--no-enable-prefix-caching" in argv and "--scheduler-cls" not in argv
+    assert ("--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching") in argv
+    assert "--scheduler-cls" not in argv
     assert not (tmp_path / "unused").exists()
 
 

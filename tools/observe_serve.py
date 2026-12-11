@@ -22,7 +22,7 @@ from .deploy import _temporary_process_context
 from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_for_release
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
-from .target_cli import target_env, serve_argv, diagnose_guard_enabled
+from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
 from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
@@ -270,6 +270,10 @@ def _preflight(config_path: Path, config: dict, env: dict, log_dir: Path,
         raise RuntimeError("signed build and real NPU CV/rotation evidence incomplete")
     status["operator_gate"] = evidence
     atomic_json(log_dir / "status.json", status)
+    mode = config.get("current_fia_mode")
+    if mode in ("b", "c"):
+        _phase("qualify-current-fia", current_fia_qualification_argv(config_path, mode),
+               config=config, env=env, log_dir=log_dir, status=status)
     current = ensure_native_current_attention(config_path, config,
                 ROOT / "configs/acceptance.json", log_dir / "accuracy")
     if current.get("status") != "passed" or current.get("resource_release") != "passed":
@@ -1199,7 +1203,8 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["enable_prefix_caching"] = enable_prefix_caching
         if diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None))
+        config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None),
+                                current_fia=getattr(model_options, "current_fia", None))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
             status.update(measurement='operator_correctness_probe' if probe_only else 'service_correctness_and_passive_counters',
@@ -1446,12 +1451,14 @@ def main(argv=None) -> int:
             selected["enable_prefix_caching"] = args.enable_prefix_caching
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, args.variant, attention_opts=args.attention_opts)
+        config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia)
         diagnostic = diagnose_guard_enabled(config)
         if diagnostic and (args.variant == "native" or args.probe_only):
             parser.error("--diagnose-trap requires an OSCAR service, not native or probe-only")
         phases = ["install", "signed_operator_gate" if args.variant != "native" else "native_start"]
         if args.variant == "candidate":
+            if config.get("current_fia_mode") in ("b", "c"):
+                phases.append("qualify-current-fia")
             if config.get("experimental_official_math", False):
                 phases.append("official_rotation_merge_precision_error_graph_gate")
             elif config.get("experimental_aligned_math", False):

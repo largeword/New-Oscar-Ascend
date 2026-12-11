@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tools import install_serve, observe_serve
+from tools import deploy, install_serve, observe_serve
 from tools.serving_variants import variant_config, variant_features
 
 
@@ -29,6 +29,26 @@ def test_install_and_probe_plans_select_the_same_bundle(variant, enabled, capsys
         "hybrid_l1_decode": enabled, "bf16_attention": enabled, "aligned_math": enabled,
         "c16_tuned": enabled, "official_math": enabled, "whole_prefill": False}
     assert install["probes"] == "none"
+    assert install["runtime_selection"]["current_fia_mode"] == ("c" if enabled else None)
+
+
+@pytest.mark.parametrize("mode,opts", [("c", "4"), ("b", "2,3"), ("v1", "none")])
+def test_probe_and_service_apply_fia_and_attention_choices_independently(mode, opts, capsys):
+    args = ["--plan", "--variant", "candidate", "--current-fia", mode, "--attention-opts", opts]
+    assert install_serve.main(args) == 0
+    direct = json.loads(capsys.readouterr().out)
+    assert observe_serve.main(args) == 0
+    probe = json.loads(capsys.readouterr().out)
+    assert deploy.main(args) == 0
+    deployment = json.loads(capsys.readouterr().out)
+    nested = dict(deployment["stages"])["bf16-correctness-gates"]
+    assert nested[nested.index("--current-fia") + 1] == mode
+    assert nested[nested.index("--attention-opts") + 1] == opts
+    assert ("qualify-current-fia" in probe["phases"]) == (mode != "v1")
+    assert direct["runtime_selection"] == probe["runtime_selection"]
+    assert direct["runtime_selection"]["current_fia_mode"] == mode
+    for number, feature in [(2, "strided_projection"), (3, "skip_negative_slots"), (4, "coalesce_history_writes")]:
+        assert direct["optimizations"][feature] == (str(number) in opts.split(","))
 
 
 def test_default_retains_config_and_candidate_does_not_mutate_input():

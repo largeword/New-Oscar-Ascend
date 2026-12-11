@@ -13,7 +13,7 @@ import sys
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv
 from .model_config import add_model_arguments, apply_model_options
-from .serving_variants import variant_config
+from .serving_variants import ATTENTION_FLAGS, add_attention_options, variant_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -105,11 +105,13 @@ def _temporary_process_context(env: dict[str, str], argv: list[str]):
         sys.argv = prior_argv
 
 
-def _bf16_plan(config_path: Path, log_dir: Path):
+def _bf16_plan(config_path: Path, log_dir: Path, config: dict):
     """Reuse the complete signed correctness gates, without paired load."""
+    attention_opts = ",".join(str(number) for number, flag in ATTENTION_FLAGS.items() if config.get(flag)) or "none"
     return [
         ("bf16-correctness-gates", [sys.executable, "-m", "tools.observe_serve",
             "--config", str(config_path), "--variant", "candidate", "--probe-only",
+            "--attention-opts", attention_opts, "--current-fia", config["current_fia_mode"],
             "--log-dir", str(log_dir / "bf16-correctness")]),
         ("service-probe", [sys.executable, "-m", "tools.service_probe", "--config", str(config_path),
             "--correctness-only", "--log-dir", str(log_dir / "service-probe"),
@@ -120,7 +122,7 @@ def _bf16_plan(config_path: Path, log_dir: Path):
 def _run_bf16_deployment(config, config_path, log_dir, status, env) -> int:
     status.update(performance="not_run_user_requested", validation_mode="correctness_only_user_requested")
     digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
-    stages = _bf16_plan(config_path, log_dir)
+    stages = _bf16_plan(config_path, log_dir, config)
     gate_status_path = log_dir / "bf16-correctness" / "status.json"
     service_path = log_dir / "service-probe-report.json"
     for path in (gate_status_path, service_path):
@@ -187,6 +189,7 @@ def main(argv=None) -> int:
     parser.add_argument("--variant", choices=("baseline", "candidate"),
                         help="full deployment defaults to candidate; baseline retains the legacy FP32 protocol")
     add_model_arguments(parser)
+    add_attention_options(parser)
     args = parser.parse_args(argv)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     log_dir = (args.log_dir or ROOT / "logs" / stamp).resolve()
@@ -201,7 +204,8 @@ def main(argv=None) -> int:
         original_config = dict(config)
         require_model = not args.plan and args.only in {None, "prepare-rotations", "native-synthetic", "service-probe"}
         config = apply_model_options(config, args, require_model=require_model)
-        config = variant_config(config, args.variant or (None if args.only else "candidate"))
+        config = variant_config(config, args.variant or (None if args.only else "candidate"),
+                                attention_opts=args.attention_opts, current_fia=args.current_fia)
     except (OSError, ValueError) as exc:
         if not args.plan:
             (log_dir / "config.log").write_text(f"FAILED phase=config: {exc}\n")
@@ -210,7 +214,7 @@ def main(argv=None) -> int:
         raise
     effective_path = log_dir / "effective-target.json" if config != original_config else args.config.resolve()
     bf16 = config.get("experimental_bf16_attention", False) and not args.only
-    stages = _bf16_plan(effective_path, log_dir) if bf16 else plan(args.config, log_dir)
+    stages = _bf16_plan(effective_path, log_dir, config) if bf16 else plan(args.config, log_dir)
     if args.only:
         stages = [x for x in stages + diagnostic_plan(log_dir) if x[0] == args.only]
         if len(stages) != 1:
