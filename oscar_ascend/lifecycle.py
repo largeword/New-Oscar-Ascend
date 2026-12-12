@@ -5,9 +5,13 @@ complete immutable prefix pages. Native page IDs, rather than transient batch
 rows, therefore own both INT2 data and the exact page-boundary snapshot.
 No request lifecycle is inferred from a guessed materialized-length counter.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .layout import HybridPageLayout
+
+
+STAGE_PAGE_TOKENS = 128
+_SNAPSHOT_ALIGNMENT = 512
 
 
 @dataclass(frozen=True)
@@ -16,6 +20,7 @@ class SnapshotLayout:
     sink_tokens: int
     recent_tokens: int
     speculative_tokens: int
+    compact: bool = False
 
     def __post_init__(self):
         for name in ("sink_tokens", "recent_tokens", "speculative_tokens"):
@@ -33,6 +38,8 @@ class SnapshotLayout:
                 f"native padding provides {self.page.native_padding_bytes}")
         if self.page.native_padding_bytes % 8:
             raise ValueError("snapshot page stride must be int64 aligned")
+        if self.stride_bytes > self.page.native_padding_bytes:
+            raise ValueError("aligned snapshots exceed the native padding")
 
     @property
     def ring_tokens(self):
@@ -59,6 +66,42 @@ class SnapshotLayout:
     def required_bytes(self):
         return self.key_bytes + self.value_bytes + self.rows * 8
 
+    @property
+    def stride_bytes(self):
+        if not self.compact:
+            return self.page.native_padding_bytes
+        a = _SNAPSHOT_ALIGNMENT
+        return (self.required_bytes + a - 1) // a * a
+
+    def for_staging(self):
+        """Consolidate the slack *after* the complete physical snapshot slab."""
+        return replace(self, compact=True)
+
+    def staging_capacity(self, num_blocks):
+        slot = self.page.slot_layout
+        if (not self.compact or slot.head_size != slot.head_size_v
+                or self.base(num_blocks) % _SNAPSHOT_ALIGNMENT
+                or self.page.page_size_bytes % _SNAPSHOT_ALIGNMENT):
+            return 0
+        spare = num_blocks * (self.page.native_padding_bytes - self.stride_bytes)
+        return spare // (STAGE_PAGE_TOKENS * slot.bf16_token_bytes) * STAGE_PAGE_TOKENS
+
+    def staging_view(self, raw, num_blocks, capacity):
+        """Expose two contiguous BF16 banks within this owner's unused tail."""
+        import torch
+        if (type(capacity) is not int or capacity <= 0 or capacity % STAGE_PAGE_TOKENS
+                or capacity > self.staging_capacity(num_blocks)):
+            raise ValueError("staging capacity exceeds aligned snapshot slack")
+        if (raw.ndim != 1 or raw.stride() != (1,) or raw.element_size() != 1
+                or raw.storage_offset() % _SNAPSHOT_ALIGNMENT
+                or raw.numel() != num_blocks * self.page.page_size_bytes):
+            raise ValueError("staging requires one aligned native layer allocation")
+        start = self.base(num_blocks) + self.stride_bytes * num_blocks
+        slot = self.page.slot_layout
+        region = raw.narrow(0, start, capacity * slot.bf16_token_bytes)
+        return region.view(torch.bfloat16).view(
+            2, capacity, slot.num_kv_heads, slot.head_size).transpose(0, 1)
+
     def base(self, num_blocks):
         if type(num_blocks) is not int or num_blocks <= 0:
             raise ValueError("num_blocks must be positive")
@@ -68,7 +111,7 @@ class SnapshotLayout:
 
     def interval(self, num_blocks, physical_page):
         self.page._check_page(num_blocks, physical_page)
-        start = self.base(num_blocks) + physical_page * self.page.native_padding_bytes
+        start = self.base(num_blocks) + physical_page * self.stride_bytes
         return start, start + self.required_bytes
 
     def row_for_position(self, position):
@@ -87,7 +130,7 @@ class SnapshotLayout:
         if raw.numel() != num_blocks * self.page.page_size_bytes:
             raise ValueError("snapshot allocation does not match the native pool")
         slot = self.page.slot_layout
-        padding = self.page.native_padding_bytes
+        padding = self.stride_bytes
         base = raw.storage_offset() + self.base(num_blocks)
         half = raw.view(torch.bfloat16)
         keys = half.as_strided(

@@ -48,6 +48,9 @@ class OscarMetadata:
     # Eager mixed execution may partition existing scratch by parent token
     # span. This is an external-plugin lease description, never native data.
     prepare_region: Any = None
+    # Eager prompt work only. Decode graphs retain their native static buffers.
+    deferred_rows: Any = None
+    deferred_store: Any = None
 
     @property
     def block_table(self):

@@ -3,6 +3,7 @@
 The fixture was captured from f96820f1. The 2026-10-18 user authorization changes
 model, public model name, activation dtype, weight quantization and the old
 checkpoint-specific YaRN override (official Qwen3.8 uses default RoPE).
+The feature candidate additionally selects its prefill KV policy at startup.
 The explicit APC-on/off cases retain their original native settings.
 """
 import json
@@ -22,6 +23,12 @@ def authorized_model_arguments(argv):
     start = result.index('--quantization')
     result[start:start + 2] = ['--dtype', 'bfloat16']
     result[result.index("--hf-overrides")+1] = "{}"
+    additional = result.index('--additional-config') + 1
+    config = json.loads(result[additional])
+    config['oscar_prefill_kv_quant'] = 'deferred'
+    config['oscar_deferred_sink_tokens'] = 64
+    config['oscar_deferred_recent_tokens'] = 256
+    result[additional] = json.dumps(config, separators=(',', ':'))
     return result
 
 

@@ -1,4 +1,4 @@
-"""Exercise candidate publication across two chunks using CPU doubles for NPU ops."""
+"""Exercise immediate fallback publication across two chunks using CPU doubles for NPU ops."""
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -12,10 +12,10 @@ from tools.aligned_reference import pack_kv
 from tools.serving_variants import variant_config
 
 
-def test_candidate_publishes_each_prefill_chunk_after_attention(monkeypatch):
+def test_immediate_publishes_each_prefill_chunk_after_attention(monkeypatch):
     chunk, dim = 4, 256
     f = _fixture(monkeypatch, False, context=0, dim=dim, tokens=chunk)
-    candidate = variant_config({}, "candidate")
+    candidate = variant_config({}, "candidate", prefill_kv_quant="immediate")
     f.impl.provider.config = candidate
     w = f.workspace
     vars(w).update(vars(workspace(n=chunk)))

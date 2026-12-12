@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 from .model_config import add_model_arguments, apply_model_options, resolve_mamba_cache_dtypes
-from .serving_variants import normalize_prefill_kv_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,7 +50,6 @@ def diagnose_guard_enabled(config: dict) -> bool:
 
 
 def serve_argv(config: dict) -> list[str]:
-    config = normalize_prefill_kv_config(config)
     speculative = config.get("speculative_config")
     if (not isinstance(speculative, dict)
             or type(speculative.get("num_speculative_tokens")) is not int
@@ -114,7 +112,6 @@ def serve_argv(config: dict) -> list[str]:
 
 
 def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, str]:
-    config = normalize_prefill_kv_config(config)
     env = dict(os.environ if base is None else base)
     if config.get("experimental_bf16_attention",False) and not diagnose_guard_enabled(config):
         # User paused performance work. A stale inherited observer control
@@ -126,7 +123,8 @@ def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, st
     devices = validate_placement(config)
     env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
     env["OSCAR_ENABLED"] = "1"
-    env.pop("OSCAR_PREFILL_KV_QUANT", None)
+    env["OSCAR_PREFILL_KV_QUANT"] = config.get("additional_config", {}).get(
+        "oscar_prefill_kv_quant", "immediate")
     plugins = [p.strip() for p in env.get("VLLM_PLUGINS", "").split(",") if p.strip()]
     # With no allowlist vLLM loads every registered plugin. Do not accidentally exclude Ascend.
     if plugins:
@@ -148,7 +146,7 @@ def main(argv=None) -> int:
     add_model_arguments(parser)
     args = parser.parse_args(argv)
     original = json.loads(args.config.read_text())
-    config = apply_model_options(normalize_prefill_kv_config(original), args, require_model=not args.print_command)
+    config = apply_model_options(original, args, require_model=not args.print_command)
     command = serve_argv(config)
     if args.print_command:
         import shlex
@@ -188,7 +186,6 @@ def _run_service(config: dict, config_path: Path, command: list[str], *, native:
     print("[oscar] COMPILE_CACHE " + json.dumps(cache, separators=(",", ":")), flush=True)
     if "OSCAR_PASSIVE_TIMING_CONTROL" not in env:
         os.environ.pop("OSCAR_PASSIVE_TIMING_CONTROL",None)
-    os.environ.pop("OSCAR_PREFILL_KV_QUANT", None)
     os.environ.update(env)
     os.environ["OSCAR_TARGET_CONFIG"]=str(config_path.resolve())
     if diagnose_guard_enabled(config):

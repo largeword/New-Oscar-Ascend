@@ -204,8 +204,9 @@ class GraphWorkspace:
         c = geometry.history_tokens
         self.query_rot = torch.empty((c, h, d), dtype=torch.bfloat16 if geometry.aligned_math else torch.float32, device=device)
         # qkv.split leaves a strided value projection in the native model.
-        # These bounded current-step copies are reused; no historical KV is
-        # ever copied here. Contiguous projections use their original storage.
+        # Contiguous projections use their original storage. After attention
+        # consumes the inputs, fragmented staging pages can be gathered into
+        # these bounded K/V buffers for the final INT2 write.
         self.query_input = torch.empty((n, h, d), dtype=torch.bfloat16, device=device)
         self.key_input = torch.empty((n, geometry.kv_heads, d), dtype=torch.bfloat16, device=device)
         self.value_input = torch.empty_like(self.key_input)
@@ -325,6 +326,8 @@ class LayerState:
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
     attention_counters: Any = None
+    deferred_kv: Any = None
+    deferred_tracking: Any = None
 
 
 @dataclass(frozen=True)
@@ -950,6 +953,10 @@ class AscendRuntimeProvider:
             else:
                 packed = packed_view(byte_raw, blocks, spec.layout)
                 snapshots = self._snapshot_layout(spec)
+                if getattr(runner, "_oscar_staging_token_capacity", 0):
+                    snapshots = snapshots.for_staging()
+                    if snapshots != runner._oscar_staging_layout:
+                        raise OscarReadinessError("worker and scheduler disagree on compact snapshot layout")
                 wk, wv, tags = snapshots.views(byte_raw, blocks)
                 tags.fill_(-1)
                 window_map = window_status = None
@@ -984,6 +991,33 @@ class AscendRuntimeProvider:
                       scratch_bytes=workspace.geometry.total_bytes,
                       raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape="native")
         return views
+
+    def initialize_deferred_arena(self, runner):
+        from .integration.deferred_worker import DeferredWorker
+        from .ops.loader import require_capabilities
+
+        if getattr(self, "deferred_worker", None) is not None:
+            raise OscarReadinessError("deferred BF16 arena was already initialized")
+        capacity = runner._oscar_staging_token_capacity
+        if not capacity:
+            return
+        require_capabilities({"pack_prefill_int2_out"})
+        draft_names = [name for name in self.layers if canonical_rotation_name(name) is None]
+        self.deferred_worker = DeferredWorker(runner, self.layers, capacity, draft_names)
+        self.layers.update(self.deferred_worker.layers)
+
+    def publish_deferred_step(self, runner, output):
+        worker = getattr(self, "deferred_worker", None)
+        if worker is not None:
+            worker.publish(output)
+        elif getattr(getattr(output, "oscar_deferred", None), "requests", None):
+            raise OscarReadinessError("scheduler sent BF16 leases to a worker without staging space")
+
+    def finish_deferred_step(self, runner, result):
+        self.deferred_worker.finish(self, result)
+
+    def note_deferred_draft_skip(self, runner):
+        self.deferred_worker.note_draft_skip()
 
     @staticmethod
     def _attention_counters(name):
