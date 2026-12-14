@@ -19,6 +19,7 @@ import pytest
 from oscar_ascend.integration.current_only_plan import plan_current_suffix
 from oscar_ascend.ops.cv_dispatch import OFFICIAL_CV_MAP, select_cv_op
 from tools import generate_official_attention as generated
+from tools.official_decode_release import transform
 from tools import install_serve, observe_serve
 from tools.serving_variants import variant_config
 
@@ -54,7 +55,9 @@ def without_finite_candidate(path, source):
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
     # This round adds separate resident/lazy kernels and an opt-in diagnostic
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
-    for fixture in ('current_fia_host_overlay', 'tp_rotation_host_overlay',  # beadd17 TP head ownership
+    if path == 'csrc/kernels/attention_cv_official_decode.cpp':
+        source = transform(source, reverse=True)
+    for fixture in ('partition_starts_host_overlay', 'current_fia_host_overlay', 'tp_rotation_host_overlay',
                     'attention_port_host_overlay', 'attention_pipeline_host_overlay',
                     'attention_bundle_host_overlay'):
         overlay = json.loads((ROOT / 'tests/fixtures' / f'{fixture}.json').read_text())
@@ -111,7 +114,9 @@ def test_default_and_packaged_generation_cannot_reenable_decode_cast_experiment(
     assert inspect.signature(generated.decode).parameters["optimize"].default is False
     assert digest(generated.decode()) == expected
     assert digest(generated.decode(optimize=False)) == expected
-    assert digest(generated.outputs()[path]) == expected
+    packaged = generated.outputs()[path]
+    assert digest(packaged) == "82064d7748487b64e6120833c0ee9b47c6c60fe0d92e9264a78984968c52ad8f"
+    assert digest(transform(packaged, reverse=True)) == expected
     assert digest(generated.cluster(16)) == RETAINED_34BC_SHA256[
         "csrc/kernels/attention_cv_official_cluster16.cpp"]
     assert digest(generated.cluster(4)) == BASE_232B_SHA256[

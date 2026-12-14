@@ -21,6 +21,7 @@ from .current_fia_stats import record_current_fia
 from .guard_diag import run_status_guard
 from .metadata import slice_window_map
 from .official_math import project_inputs
+from .prepare_reuse import partition_query_starts
 from .runtime_api import OscarReadinessError
 from ..timing import phase
 
@@ -74,7 +75,9 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
         if slots.dtype==torch.int32:
             workspace.slots[:fresh].copy_(slots)
             slots=workspace.slots[:fresh]
-        starts=metadata.query_start_loc[r:r+plan.fresh_requests+1]-cut
+        starts=partition_query_starts(
+            metadata, layer.layer_name, r, r+plan.fresh_requests, cut,
+            enabled=official_math and impl.provider.config.get("experimental_prepare_reuse", False))
         task_count=fresh*hk*3
         tasks=workspace.tasks[:task_count]
         positions=workspace.positions[:fresh]

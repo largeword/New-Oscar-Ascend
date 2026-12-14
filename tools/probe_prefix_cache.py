@@ -39,6 +39,7 @@ SOURCE_PATHS = (
     "csrc/include/oscar_aligned_store_launch.h", "tools/probe_prefix_cache.py",
     "tools/official_reference.py", "tools/official_runtime_oracle.py", "configs/acceptance_official_bf16.json",
     "csrc/kernels/attention_official_tasks.cpp", "csrc/kernels/attention_cv_official_decode.cpp",
+    "csrc/kernels/attention_official_finite.h", "csrc/kernels/attention_c16_softmax_helpers.h",
     "oscar_ascend/integration/official_math.py", "oscar_ascend/integration/aligned_math.py",
 )
 
