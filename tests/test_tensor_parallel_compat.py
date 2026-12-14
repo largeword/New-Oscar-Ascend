@@ -41,7 +41,7 @@ def test_invalid_native_head_layout_fails_explicitly(heads, rank, tp):
     with pytest.raises(ValueError): kv_head_indices(heads, rank, tp)
 
 
-@pytest.mark.parametrize('tp', [2,4,8])
+@pytest.mark.parametrize('tp', [1,2,4,8])
 def test_devices_and_resource_snapshots_follow_selected_capacity(tp):
     devices = list(range(4, 4 + tp))
     env = target_env({'devices':devices, 'tensor_parallel_size':tp, 'data_parallel_size':1}, base={})
@@ -126,20 +126,21 @@ def test_tp2_grouped_rotation_and_dense_attention_use_each_head(current_only,str
     assert reader_rotation(s).shape==(d,d)  # Reserved reader ABI, no inverse there.
 
 
-@pytest.mark.parametrize('tp', [2,8])
-def test_install_phases_and_service_receive_same_tp_config(monkeypatch,tmp_path,tp):
+@pytest.mark.parametrize('tp,dp', [(2,1), (8,1), (4,2), (2,4), (1,8)])
+def test_install_phases_and_service_receive_same_parallel_config(monkeypatch,tmp_path,tp,dp):
     from tools import install_serve
     from tools.phase import PhaseResult
     config=json.loads((install_serve.ROOT/'configs/target.json').read_text())
     model=tmp_path/'model';model.mkdir()
     (model/'config.json').write_text(json.dumps({'architectures':['Qwen3_5ForConditionalGeneration']}))
-    devices=list(range(4,4+tp))
-    config.update(model=str(model),devices=devices,tensor_parallel_size=tp)
+    devices=list(reversed(range(tp*dp)))
+    config.update(model=str(model),devices=devices,tensor_parallel_size=tp,data_parallel_size=dp)
     source=tmp_path/'target.json';source.write_text(json.dumps(config));before=source.read_bytes()
     phases=[]
     def check(path,env):
         effective=json.loads(path.read_text())
         assert effective['tensor_parallel_size']==tp and effective['devices']==devices
+        assert effective['data_parallel_size']==dp
         assert effective['rotation_variant']=='perhead_center'
         assert env['ASCEND_RT_VISIBLE_DEVICES']==','.join(map(str,devices))
     def run_phase(name,command,*,env,log_dir,**kwargs):
@@ -157,18 +158,34 @@ def test_install_phases_and_service_receive_same_tp_config(monkeypatch,tmp_path,
     assert source.read_bytes()==before
 
 
-@pytest.mark.parametrize('tp', [2,8])
-def test_candidate_install_plan_uses_configured_tp_and_devices(tmp_path,capsys,tp):
-    from tools import install_serve
+@pytest.mark.parametrize('tp', [1,2,4,8])
+@pytest.mark.parametrize('dp', [1,2,4,8])
+def test_candidate_install_plan_uses_configured_parallelism_and_devices(tmp_path,capsys,tp,dp):
+    from tools import install_serve, qualify_current_fia
     config=json.loads((install_serve.ROOT/'configs/target.json').read_text())
-    config.update(devices=list(range(tp)),tensor_parallel_size=tp)
+    devices=list(reversed(range(tp*dp+1)))
+    config.update(devices=devices,tensor_parallel_size=tp,data_parallel_size=dp)
     path=tmp_path/'target.json';path.write_text(json.dumps(config))
     assert install_serve.main(['--plan','--config',str(path),'--variant','candidate'])==0
     plan=json.loads(capsys.readouterr().out)
     argv=plan['vllm_argv']
     assert argv[argv.index('--tensor-parallel-size')+1]==str(tp)
-    assert plan['target_devices']==list(range(tp))
+    assert argv[argv.index('--data-parallel-size')+1]==str(dp)
+    assert plan['target_devices']==devices
+    assert qualify_current_fia._serving_cards(config)==devices[:tp*dp]
     assert plan['runtime_selection']['rotation_variant']=='perhead_center'
+
+
+@pytest.mark.parametrize('launcher', ['deploy', 'install_serve', 'observe_serve'])
+def test_all_plans_reject_undersized_dp_placement(tmp_path, launcher):
+    from tools import deploy, install_serve, observe_serve
+    entry = {'deploy': deploy, 'install_serve': install_serve, 'observe_serve': observe_serve}[launcher]
+    config = json.loads((install_serve.ROOT / 'configs/target.json').read_text())
+    config.update(devices=list(range(7)), tensor_parallel_size=4, data_parallel_size=2)
+    path = tmp_path / 'target.json'
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="TP=4, DP=2 requires at least 8"):
+        entry.main(['--plan', '--config', str(path), '--variant', 'candidate'])
 
 
 def calibration_ranks(tp):

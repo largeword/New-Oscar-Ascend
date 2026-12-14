@@ -762,9 +762,12 @@ def _lifecycle_precision_mismatches(report: dict, config: dict) -> list[str]:
     if type(enabled) is not bool:raise ValueError("experimental_bf16_attention must be an explicit boolean")
     reported=report.get("bf16_attention",False)
     bad=[]
-    if config.get("tensor_parallel_size") == 2 and report.get("head_geometry") != {
-            "query": 12, "kv": 2, "dim": 256}:
-        bad.append("head_geometry")
+    tp = config.get("tensor_parallel_size", 4)
+    if tp != 4 or "head_geometry" in report:
+        from .probe_native_current_fia import qwen27b_geometry
+        query, kv, dim = qwen27b_geometry(tp)
+        if report.get("head_geometry") != {"query": query, "kv": kv, "dim": dim}:
+            bad.append("head_geometry")
     if type(reported) is not bool or reported!=enabled:bad.append("bf16_attention")
     if enabled:
         aligned=config.get("experimental_aligned_math",False)
@@ -1452,6 +1455,8 @@ def main(argv=None) -> int:
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
         config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia)
+        from .device_config import validate_placement
+        validate_placement(config)
         diagnostic = diagnose_guard_enabled(config)
         if diagnostic and (args.variant == "native" or args.probe_only):
             parser.error("--diagnose-trap requires an OSCAR service, not native or probe-only")

@@ -99,9 +99,9 @@ def validate_case_evidence(report, acceptance):
                 raise RuntimeError('first-MTP did not exercise actual BF16 CV/q1')
 
 
-def run_case(torch,target,acceptance,device,cores,case,*,kv_heads):
+def run_case(torch,target,acceptance,device,cores,case,*,query_heads,kv_heads):
     qlens,slot=case;name=case_name(case)
-    shape=reuse.Shape(name,qlens,(511,769),256,kv_heads,1,False)
+    shape=reuse.Shape(name,qlens,(511,769),256,kv_heads,1,False,gqa_ratio=query_heads // kv_heads)
     fixture=shared.make_fixture(torch,shape,target,rotation_mode='identity')
     bf16=target.get('experimental_bf16_attention',False)
     expected={side:shared._expected(fixture,target,native_current=enabled)
@@ -215,7 +215,7 @@ def probe(config_path,acceptance_path):
           if target.get('experimental_bf16_attention',False) else set()),path)
     rows=[];device=torch.device('npu:0');cores=reuse._core_count(torch,target)
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case,kv_heads=kv_heads))
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads))
         gc.collect();torch.npu.empty_cache()
     report={'status':'passed','device_completion':'passed','precision':'passed','store_bitwise':'passed',
             'decode_after_store':'passed','cases':rows,'artifact_signature':manifest['signature'],

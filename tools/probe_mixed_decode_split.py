@@ -78,9 +78,10 @@ def _initial_forward(torch,impl,state,tensors,metadata,cut):
     return output,lse,records
 
 
-def run_case(torch,target,acceptance,device,cores,case,*,kv_heads):
+def run_case(torch,target,acceptance,device,cores,case,*,query_heads,kv_heads):
     mode='identity' if case.draft else 'hadamard'
-    fixture=shared.make_fixture(torch,reuse.Shape(case.name,case.lengths,case.contexts,256,kv_heads,1,False),target,
+    fixture=shared.make_fixture(torch,reuse.Shape(case.name,case.lengths,case.contexts,256,kv_heads,1,False,
+                                gqa_ratio=query_heads // kv_heads),target,
                                rotation_mode=mode)
     bf16=target.get('experimental_bf16_attention',False)
     expected_oracle=shared._expected(fixture,target,native_current=not shared.official_enabled(target))
@@ -229,7 +230,7 @@ def probe(config_path,acceptance_path):
                          (set(shared.selected_operators(target).values()) if target.get('experimental_bf16_attention',False) else set()))
     rows=[];device=torch.device('npu:0');cores=reuse._core_count(torch,target)
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case,kv_heads=kv_heads));gc.collect();torch.npu.empty_cache()
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads));gc.collect();torch.npu.empty_cache()
         if rows[-1]['status']!='passed':raise RuntimeError('partition regression: '+case.name)
     report={'status':'passed','precision':'passed','performance':'not_run_user_requested' if target.get('experimental_bf16_attention',False) else 'passed','store_bitwise':'passed',
             'device_completion':'passed','cases':rows,'artifact_signature':manifest['signature'],

@@ -69,6 +69,10 @@ def _target_geometry(target: dict) -> tuple[int, int, int]:
         if type(hidden) is not int or hidden % heads:
             raise NativeCurrentFIAProbeError("target model must declare a valid head_dim or hidden_size")
         dim = hidden // heads
+    return _rank_geometry(tp, heads, kv_heads, dim)
+
+
+def _rank_geometry(tp: int, heads: int, kv_heads: int, dim: int) -> tuple[int, int, int]:
     from oscar_ascend.tensor_parallel import kv_head_indices
     try:
         local_kv_heads = len(kv_head_indices(kv_heads, 0, tp))
@@ -78,6 +82,11 @@ def _target_geometry(target: dict) -> tuple[int, int, int]:
             or heads < kv_heads or (heads // tp) % local_kv_heads):
         raise NativeCurrentFIAProbeError("target head geometry is incompatible with OSCAR TP/CV")
     return heads // tp, local_kv_heads, dim
+
+
+def qwen27b_geometry(tp: int) -> tuple[int, int, int]:
+    """Expected local heads for the Qwen27B deployment probes, including KV replicas."""
+    return _rank_geometry(tp, 24, 4, 256)
 
 
 def _select_target_npu(target: dict) -> None:

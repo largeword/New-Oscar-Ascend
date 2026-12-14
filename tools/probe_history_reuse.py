@@ -67,16 +67,18 @@ class Shape:
     required_clusters: int | None = None
     padded_tokens: int | None = None
     slot_context: bool = False
+    gqa_ratio: int = 6
 
     @property
     def heads(self) -> int:
-        return self.kv_heads * 6
+        return self.kv_heads * self.gqa_ratio
 
     def validate(self) -> None:
         if (len(self.qlens) != len(self.contexts) or not self.qlens or
                 any(type(x) is not int or x <= 0 for x in self.qlens) or
                 any(type(x) is not int or x < 0 for x in self.contexts) or
                 self.dim not in (64, 128, 256) or self.kv_heads <= 0 or
+                type(self.gqa_ratio) is not int or self.gqa_ratio <= 0 or
                 self.splits <= 0 or self.splits > 32 or self.recent_tokens <= 0 or
                 (self.padded_tokens is not None and
                  (type(self.padded_tokens) is not int or self.padded_tokens < sum(self.qlens))) or

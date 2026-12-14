@@ -51,11 +51,11 @@ def selected_operators(target):
 
 def target_probe_geometry(target):
     """Validate the actual rank geometry used by the Qwen lifecycle fixtures."""
-    from .probe_native_current_fia import _target_geometry
+    from .probe_native_current_fia import _target_geometry, qwen27b_geometry
     geometry = _target_geometry(target)
-    expected = {2: (12, 2, 256), 4: (6, 1, 256)}.get(target["tensor_parallel_size"])
+    expected = qwen27b_geometry(target["tensor_parallel_size"])
     if geometry != expected:
-        raise RuntimeError(f"Qwen lifecycle probe requires TP2/TP4 rank geometry, got {geometry}")
+        raise RuntimeError(f"Qwen lifecycle probe requires rank geometry {expected}, got {geometry}")
     return geometry
 
 
@@ -486,12 +486,12 @@ def _decode_after_store(torch, fixture, tensors, old_impl, old, new_impl, new, d
             "independent_oracle":"passed","subsequent_store_bitwise":"passed",**errors}
 
 
-def run_case(torch, target, acceptance, device, cores, case, *, kv_heads):
+def run_case(torch, target, acceptance, device, cores, case, *, query_heads, kv_heads):
     fresh,draft,slot_type,paired=case
     name=_case_name(case)
     print(f"[oscar] CURRENT_ONLY_CASE_BEGIN case={name}",flush=True)
     shape=reuse.Shape(name,(4,fresh) if paired else (fresh,),
-        (511,0) if paired else (0,),256,kv_heads,1,False)
+        (511,0) if paired else (0,),256,kv_heads,1,False,gqa_ratio=query_heads // kv_heads)
     rotation_mode = _rotation_mode(target,draft)
     fixture=make_fixture(torch,shape,target,rotation_mode=rotation_mode)
     bf16=target.get("experimental_bf16_attention",False)
@@ -593,7 +593,7 @@ def probe(config_path, acceptance_path):
     cores=reuse._core_count(torch,target);device=torch.device("npu:0")
     rows=[]
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case,kv_heads=kv_heads))
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads))
         gc.collect();torch.npu.empty_cache()
     report={"status":"passed","precision":"passed","store_bitwise":"passed",
         "decode_after_store":"passed","device_completion":"passed","cases":rows,

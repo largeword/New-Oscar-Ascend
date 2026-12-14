@@ -12,11 +12,19 @@ import pytest
 from tools import observe_serve, probe_current_only as probe
 
 
-@pytest.mark.parametrize(("tp", "geometry"), [(2, (12, 2, 256)), (4, (6, 1, 256))])
+@pytest.mark.parametrize(("tp", "geometry"), [(1, (24, 4, 256)), (2, (12, 2, 256)),
+                                              (4, (6, 1, 256)), (8, (3, 1, 256))])
 def test_model_geometry_drives_lifecycle_gates(tmp_path, tp, geometry):
     model = {"num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256}
     (tmp_path / "config.json").write_text(json.dumps({"text_config": model}))
     assert probe.target_probe_geometry({"model": str(tmp_path), "tensor_parallel_size": tp}) == geometry
+
+
+def test_lifecycle_rejects_uneven_kv_replication(tmp_path):
+    model = {"num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256}
+    (tmp_path / "config.json").write_text(json.dumps(model))
+    with pytest.raises(RuntimeError, match="incompatible"):
+        probe.target_probe_geometry({"model": str(tmp_path), "tensor_parallel_size": 6})
 
 
 def test_current_writer_witness_matches_served_candidate():

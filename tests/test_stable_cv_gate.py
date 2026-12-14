@@ -186,11 +186,12 @@ def test_each_bf16_lifecycle_parent_failure_blocks_service(monkeypatch,tmp_path,
     if failure=='child_and_release':assert state[family+'_resource_release']['status']=='failed'
 
 
-def test_tp2_lifecycle_evidence_requires_two_local_kv_heads():
-    config = {"tensor_parallel_size": 2}
+@pytest.mark.parametrize(("tp", "heads", "kv_heads"), [(1, 24, 4), (2, 12, 2), (8, 3, 1)])
+def test_lifecycle_evidence_requires_local_head_geometry(tp, heads, kv_heads):
+    config = {"tensor_parallel_size": tp}
     for geometry in (None, {"query": 6, "kv": 1, "dim": 256}):
         assert "head_geometry" in observe._lifecycle_precision_mismatches({"head_geometry": geometry}, config)
-    report = {"head_geometry": {"query": 12, "kv": 2, "dim": 256}}
+    report = {"head_geometry": {"query": heads, "kv": kv_heads, "dim": 256}}
     assert observe._lifecycle_precision_mismatches(report, config) == []
 
 

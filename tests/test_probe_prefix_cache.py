@@ -45,19 +45,24 @@ def test_fixture_uses_true_snapshot_alias_and_two_private_tails():
     assert torch.count_nonzero(probe.page_bytes(torch, raw, layout, 1)) == 0
 
 
-def test_tp2_prefix_fixture_preserves_both_kv_heads_in_storage_and_oracle():
-    layout = probe.fixture_layout(aligned=True, kv_heads=2)
+@pytest.mark.parametrize(("tp", "heads", "kv_heads"), [(1, 24, 4), (2, 12, 2), (4, 6, 1), (8, 3, 1)])
+def test_prefix_fixture_preserves_local_heads_in_storage_and_oracle(tp, heads, kv_heads):
+    layout = probe.fixture_layout(aligned=True, kv_heads=kv_heads)
+    ratio = heads // kv_heads
+    assert probe.qwen27b_geometry(tp) == (heads, kv_heads, 256)
     raw = torch.zeros(probe.BLOCKS * layout.page.page_size_bytes, dtype=torch.uint8)
     wk, wv, tags = layout.views(raw, probe.BLOCKS)
-    assert layout.page.block_size == 2304 and wk.shape[2:] == wv.shape[2:] == (2, 256)
+    assert layout.page.block_size == 2304 and wk.shape[2:] == wv.shape[2:] == (kv_heads, 256)
     assert tags.shape == wk.shape[:2]
     generator = torch.Generator().manual_seed(139)
-    prefix = tuple(torch.randn(512, 2, 256, generator=generator).bfloat16() for _ in range(2))
-    inputs = probe.make_inputs(torch, (prefix, prefix), ((3,), (2,)), 140)
+    prefix = tuple(torch.randn(512, kv_heads, 256, generator=generator).bfloat16() for _ in range(2))
+    inputs = probe.make_inputs(torch, (prefix, prefix), ((3,), (2,)), 140, gqa_ratio=ratio)
+    state = probe.allocate(torch, 'cpu', 1, aligned=True, kv_heads=kv_heads, gqa_ratio=ratio)
+    assert inputs['q'].shape == state['qr'].shape == (8, heads, 256)
     full, lse = probe.oracle(torch, (prefix, prefix), inputs, bf16=True, aligned=True, official=True)
-    assert full.shape == (8, 12, 256) and lse.shape == (8, 12)
-    for head in range(2):
-        group = slice(head * 6, (head + 1) * 6)
+    assert full.shape == (8, heads, 256) and lse.shape == (8, heads)
+    for head in range(kv_heads):
+        group = slice(head * ratio, (head + 1) * ratio)
         shard = tuple(t[:, head:head + 1] for t in prefix)
         per_head = {**inputs, 'q': inputs['q'][:, group],
                     'key': inputs['key'][:, head:head + 1], 'value': inputs['value'][:, head:head + 1]}

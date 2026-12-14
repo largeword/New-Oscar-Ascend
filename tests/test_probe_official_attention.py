@@ -342,7 +342,8 @@ def test_writer_gate_stores_rotated_exact_windows_and_replays_fresh_inputs():
 
 
 @pytest.mark.parametrize('stale_replay', [False, True])
-def test_tp2_d256_gate_checks_replayed_production_rotations(monkeypatch, stale_replay):
+@pytest.mark.parametrize('tp', [1, 2])
+def test_grouped_d256_gate_checks_replayed_production_rotations(monkeypatch, stale_replay, tp):
     from contextlib import contextmanager
     from oscar_ascend.integration import official_math
     from tools.serving_variants import variant_config
@@ -390,13 +391,15 @@ def test_tp2_d256_gate_checks_replayed_production_rotations(monkeypatch, stale_r
 
     if stale_replay:
         with pytest.raises(RuntimeError, match='signed-shift oracle'):
-            probe.tp2_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1)
+            probe.grouped_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1, tp)
         return
-    receipt = probe.tp2_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1)
-    config = variant_config({'tensor_parallel_size': 2}, 'candidate')
+    receipt = probe.grouped_rotation_gate(TorchProxy(), Ops(), torch.device('cpu'), 1, tp)
+    assert (receipt['query_heads'], receipt['kv_heads']) == (24 // tp, 4 // tp)
+    config = variant_config({'tensor_parallel_size': tp}, 'candidate')
     report = candidate_receipt(config)
-    assert probe.validate_evidence(report, config) == ['tp2_grouped_rotation']
-    report['tp2_grouped_rotation'] = receipt
+    key = f'tp{tp}_grouped_rotation'
+    assert probe.validate_evidence(report, config) == [key]
+    report[key] = receipt
     assert probe.validate_evidence(report, config) == []
-    report['tp2_grouped_rotation']['changed_input_replay'] = 'missing'
-    assert probe.validate_evidence(report, config) == ['tp2_grouped_rotation']
+    report[key]['changed_input_replay'] = 'missing'
+    assert probe.validate_evidence(report, config) == [key]

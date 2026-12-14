@@ -19,6 +19,7 @@ from oscar_ascend.lifecycle import SnapshotLayout
 from oscar_ascend.ops.cv_dispatch import select_cv_op
 from .phase import atomic_json
 from .probe_current_only import selected_writer, target_probe_geometry
+from .probe_native_current_fia import qwen27b_geometry
 from . import probe_history_reuse as reuse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,14 +56,15 @@ def fixture_layout(*, aligned=False, kv_heads=1):
                           native_page_size_bytes=817152 * kv_heads), 64, 256, 3)
 
 
-def selected_reader(config, kv_heads=1):
+def selected_reader(config):
     if config.get("enable_prefix_caching") is not True:
         raise ValueError("prefix gate requires explicit prefix caching enabled")
     if config.get("experimental_request_windows", False):
         raise ValueError("prefix gate requires physical-page snapshots")
     if not config.get("experimental_striped_cache", False):
         raise ValueError("prefix gate requires the candidate striped writer/reader")
-    selected = select_cv_op(16, GQA_RATIO * kv_heads, kv_heads, QUERIES, 4,
+    heads, kv_heads, _ = qwen27b_geometry(config.get("tensor_parallel_size", 4))
+    selected = select_cv_op(16, heads, kv_heads, QUERIES, 4,
         fast_unpack=config.get("experimental_fast_unpack", False),
         mixed_cv=config.get("experimental_mixed_cv", False), striped_cache=True,
         decode_bundle=config.get("experimental_decode_bundle", False),
@@ -78,14 +80,14 @@ def selected_reader(config, kv_heads=1):
     return selected
 
 
-def make_inputs(torch, logical, pages, seed):
+def make_inputs(torch, logical, pages, seed, *, gqa_ratio=GQA_RATIO):
     """Independent logical K/V and fixed-size native virtual128 metadata."""
     generator = torch.Generator().manual_seed(seed)
     contexts = tuple(k.shape[0] for k, _ in logical)
     if len(logical) != 2 or any(c < 320 or c + 4 > 3 * 2304 for c in contexts):
         raise ValueError("APC fixture needs two bounded positive-context forks")
     kv_heads = logical[0][0].shape[1]
-    q = torch.randn((QUERIES, GQA_RATIO * kv_heads, DIM), generator=generator).to(torch.bfloat16)
+    q = torch.randn((QUERIES, gqa_ratio * kv_heads, DIM), generator=generator).to(torch.bfloat16)
     key = torch.randn((QUERIES, kv_heads, DIM), generator=generator).to(torch.bfloat16)
     value = torch.randn((QUERIES, kv_heads, DIM), generator=generator).to(torch.bfloat16)
     table = torch.full((2, 54), -1, dtype=torch.int32)
@@ -188,14 +190,14 @@ def seed_page_chain(torch, ops, state, logical, pages):
 
 
 def allocate(torch, device, cores, *, bf16=False, aligned=False, official=False, k_clip=.96, v_clip=.92,
-             dequant_mode=1, kv_heads=1, config=None):
+             dequant_mode=1, kv_heads=1, gqa_ratio=GQA_RATIO, config=None):
     from oscar_ascend.attention_options import writer_flags
     writer_config = config if config is not None else {"experimental_aligned_math": aligned,
                                                        "experimental_official_math": official}
     layout = fixture_layout(aligned=aligned, kv_heads=kv_heads)
     raw = torch.full((BLOCKS * layout.page.page_size_bytes,), 0x55, dtype=torch.uint8, device=device)
     wk, wv, tags = layout.views(raw, BLOCKS); tags.fill_(-1)
-    n, h, d = QUERIES, GQA_RATIO * kv_heads, DIM
+    n, h, d = QUERIES, gqa_ratio * kv_heads, DIM
     return {"layout": layout, "raw": raw, "wk": wk, "wv": wv, "tags": tags,
         "rotation": torch.eye(d, dtype=torch.float32, device=device),
         "rotation_bf16": torch.eye(d, dtype=torch.bfloat16, device=device) if bf16 else None,
@@ -277,11 +279,13 @@ def check_state(torch, state, inputs, logical, immutable, tolerance):
             "input_sha256": reuse._fingerprint(inputs), "tasks_sha256": reuse._fingerprint({"tasks": tasks})}
 
 
-def run_device(torch, ops, config, cores, tolerance, *, kv_heads):
+def run_device(torch, ops, config, cores, tolerance):
     device = torch.device("npu:0")
     from .probe_current_only import CountedOps
     ops=CountedOps(ops)
-    reader = selected_reader(config, kv_heads)
+    heads, kv_heads, _ = qwen27b_geometry(config.get("tensor_parallel_size", 4))
+    ratio = heads // kv_heads
+    reader = selected_reader(config)
     rotate = "rotate_vector_init_out" if config.get("experimental_quantization_bundle", False) else "rotate_out"
     bf16=config.get('experimental_bf16_attention',False)
     aligned=config.get('experimental_aligned_math',False)
@@ -292,13 +296,13 @@ def run_device(torch, ops, config, cores, tolerance, *, kv_heads):
         raise RuntimeError('APC BF16 config did not select the matching versioned reader')
     state = allocate(torch, device, cores,bf16=bf16,aligned=aligned,official=official,
         k_clip=config.get('k_clip_ratio',.96),v_clip=config.get('v_clip_ratio',.92),
-        dequant_mode=mode, kv_heads=kv_heads, config=config)
+        dequant_mode=mode, kv_heads=kv_heads, gqa_ratio=ratio, config=config)
     generator = torch.Generator().manual_seed(137081)
     shared = tuple(torch.randn((4608, kv_heads, DIM), generator=generator).to(torch.bfloat16) for _ in range(2))
     seed_page_chain(torch, ops, state, shared, (3, 1))
     immutable = {p: page_bytes(torch, state["raw"], state["layout"], p) for p in (3, 1)}
     logical = (shared, shared)
-    cpu = make_inputs(torch, logical, ((3, 1, 5), (3, 1, 2)), 81923)
+    cpu = make_inputs(torch, logical, ((3, 1, 5), (3, 1, 2)), 81923, gqa_ratio=ratio)
     inputs = {k: v.to(device) for k, v in cpu.items()}
     execute(ops, state, inputs, reader, rotate, cores)
     first = check_state(torch, state, cpu, logical, immutable, tolerance)
@@ -316,7 +320,7 @@ def run_device(torch, ops, config, cores, tolerance, *, kv_heads):
         execute(ops, state, inputs, reader, rotate, cores)
     addresses = {k: v.data_ptr() for k, v in inputs.items()}
     logical = (shared, tuple(v[:2304] for v in shared))
-    cpu = make_inputs(torch, logical, ((3, 1, 5), (3, 4)), 81924)
+    cpu = make_inputs(torch, logical, ((3, 1, 5), (3, 4)), 81924, gqa_ratio=ratio)
     for k, v in cpu.items(): inputs[k].copy_(v)
     graph.replay()
     second = check_state(torch, state, cpu, logical, immutable, tolerance)
@@ -333,7 +337,7 @@ def run_device(torch, ops, config, cores, tolerance, *, kv_heads):
     replacement = tuple(torch.randn((512, kv_heads, DIM), generator=generator).to(torch.bfloat16) for _ in range(2))
     seed_page_chain(torch, ops, state, replacement, (5,))
     logical = (replacement, tuple(v[:2304] for v in shared))
-    cpu = make_inputs(torch, logical, ((5,), (3, 4)), 81925)
+    cpu = make_inputs(torch, logical, ((5,), (3, 4)), 81925, gqa_ratio=ratio)
     for k, v in cpu.items(): inputs[k].copy_(v)
     graph.replay()
     third = check_state(torch, state, cpu, logical, immutable, tolerance)
@@ -413,7 +417,7 @@ def probe(config_path, acceptance_path):
         "fixture_geometry": {"full_block": 2304, "mamba_block": 768, "virtual_block": 128},
         "source_binding": source_binding(), "artifact_signature": manifest["signature"],
         "artifact_sha256": manifest["sha256"],
-        **run_device(torch, torch.ops.oscar_ascend_ops, config, reuse._core_count(torch, config), acceptance["fused_attention"], kv_heads=kv_heads)}
+        **run_device(torch, torch.ops.oscar_ascend_ops, config, reuse._core_count(torch, config), acceptance["fused_attention"])}
     if config.get('experimental_bf16_attention',False):
         from .probe_current_only import precision_fields,bind_aligned_evidence
         report.update(precision_fields(config))

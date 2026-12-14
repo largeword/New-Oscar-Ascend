@@ -210,6 +210,19 @@ def _patch_runner(module: ModuleType) -> None:
             # model identity must agree before entering native model loading.
             from .integration.model_identity import validate_runner_model_identity
             validate_runner_model_identity(provider.config, runner)
+            if (release_runner and provider.config.get("data_parallel_size", 1) > 1
+                    and not getattr(runner, "_oscar_topology_logged", False)):
+                # Dense v0.30 replicas reset data_parallel_rank to zero. The
+                # index survives and tp_rank is local to this runner's group.
+                parallel = runner.vllm_config.parallel_config
+                print(f"[oscar] WORKER_TOPOLOGY dp_index={parallel.data_parallel_index} "
+                      f"dp_size={provider.config['data_parallel_size']} "
+                      f"tp_rank={runner.tp_rank} tp_size={parallel.tensor_parallel_size} "
+                      f"device={runner.device}", flush=True)
+                if os.environ.get("OSCAR_TRACE_DIR"):
+                    from .telemetry import emit_once
+                    emit_once("worker_topology", dp_index=parallel.data_parallel_index, tp_rank=runner.tp_rank)
+                runner._oscar_topology_logged = True
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):
                 provider.seal_request_windows(runner)
@@ -259,12 +272,15 @@ def request_window_runner_hooks_present(runner):
     return {"load_model", "synchronize_input_prep", "_update_states"} <= names
 
 
-def _request_windows_configured():
-    # EngineCore has no NPU runtime provider. Read only the explicit target
-    # flag; do not initialize torch or require_runtime in scheduler hooks.
+def _read_target_config():
+    # Cache planning and scheduler hooks can run before NPU workers start.
     path = Path(os.environ.get("OSCAR_TARGET_CONFIG",
                 Path(__file__).resolve().parents[1] / "configs/target.json"))
-    enabled = json.loads(path.read_text()).get("experimental_request_windows", False)
+    return json.loads(path.read_text())
+
+
+def _request_windows_configured():
+    enabled = _read_target_config().get("experimental_request_windows", False)
     if type(enabled) is not bool:
         raise OscarHookConflictError("experimental_request_windows must be an explicit boolean")
     return enabled

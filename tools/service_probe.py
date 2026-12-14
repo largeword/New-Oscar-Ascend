@@ -175,10 +175,12 @@ def _remaining(deadline, maximum):
     return seconds
 
 
-def _http(url, *, payload=None, timeout=5.0):
+def _http(url, *, payload=None, timeout=5.0, dp_index=None):
     data = None if payload is None else json.dumps(payload, allow_nan=False).encode()
     request = urllib.request.Request(url, data=data,
         headers={"Content-Type": "application/json", "Accept": "application/json"})
+    if dp_index is not None:
+        request.add_header("X-data-parallel-rank", str(dp_index))
     # A localhost service must not be routed through an inherited HTTP proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -417,7 +419,7 @@ def compact_workers(progress):
     return "; ".join(parts)
 
 
-def request_with_deadline(server, payload, *, label, timeout, quiet=False):
+def request_with_deadline(server, payload, *, label, timeout, quiet=False, dp_index=None):
     """One child per HTTP request: socket progress cannot extend the deadline.
 
     The client inherits the supervisor's group (no detached subprocess). It
@@ -433,8 +435,10 @@ def request_with_deadline(server, payload, *, label, timeout, quiet=False):
     state = {"label": label, "status": "running", "prompt_tokens": len(payload["prompt"]),
              "timeout_seconds": timeout, "started_unix": time.time()}
     atomic_json(state_path, state)
-    atomic_json(directory / "request.json", {"url": server.base_url + "/v1/completions",
-                                             "payload": payload, "timeout": timeout})
+    request = {"url": server.base_url + "/v1/completions", "payload": payload, "timeout": timeout}
+    if dp_index is not None:
+        request["dp_index"] = dp_index
+    atomic_json(directory / "request.json", request)
     _terminal(f"[oscar] REQUEST_START {label} prompt={state['prompt_tokens']} timeout={timeout:.1f}s status={state_path}")
     process = None
     environment = dict(os.environ, PYTHONUNBUFFERED="1", TORCH_DEVICE_BACKEND_AUTOLOAD="0")
@@ -489,7 +493,8 @@ def request_with_deadline(server, payload, *, label, timeout, quiet=False):
         atomic_json(state_path, state)
 
 
-def completion(server, config, tokenizer, length, *, label, timeout, prompt_ids=None, quiet=False):
+def completion(server, config, tokenizer, length, *, label, timeout, prompt_ids=None, quiet=False,
+               dp_index=None):
     server.check_alive()
     ids = exact_prompt(tokenizer, length) if prompt_ids is None else prompt_ids
     if len(ids) != length or any(type(x) is not int or x < 0 for x in ids):
@@ -499,7 +504,8 @@ def completion(server, config, tokenizer, length, *, label, timeout, prompt_ids=
                "ignore_eos": True, "temperature": 0, "seed": 46774,
                "stream": False, "add_special_tokens": False}
     started = time.monotonic()
-    response = request_with_deadline(server, payload, label=label, timeout=timeout, quiet=quiet)
+    response = request_with_deadline(server, payload, label=label, timeout=timeout, quiet=quiet,
+                                     dp_index=dp_index)
     if not isinstance(response, dict) or response.get("error"):
         raise ServiceProbeError(f"{label}: completion returned an error: {response}")
     usage, choices = response.get("usage", {}), response.get("choices")
@@ -513,6 +519,7 @@ def completion(server, config, tokenizer, length, *, label, timeout, prompt_ids=
         raise ServiceProbeError(f"{label}: unexpected finish_reason {choices[0].get('finish_reason')!r}")
     server.check_alive()
     return {"label": label, "status": "passed", "prompt_tokens": length,
+            **({"dp_index": dp_index} if dp_index is not None else {}),
             "completion_tokens": usage["completion_tokens"], "elapsed_seconds": time.monotonic() - started,
             "prompt_ids_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest(),
             "response": response}
@@ -535,7 +542,34 @@ def read_telemetry(directory):
     return records
 
 
-def evaluate_telemetry(records, *, tensor_parallel_size, expected_layers, require_mtp=True):
+def evaluate_telemetry(records, *, tensor_parallel_size, expected_layers, require_mtp=True,
+                       data_parallel_size=1):
+    if data_parallel_size > 1:
+        # v0.30 dense engines each run a separate torch process group.
+        # Match by PID so two rank-0 workers cannot supply each other's evidence.
+        workers = {}
+        for event in records:
+            if event.get("event") != "worker_topology":
+                continue
+            pid, dp, tp = (event.get(k) for k in ("pid", "dp_index", "tp_rank"))
+            if (not all(type(x) is int for x in (pid, dp, tp))
+                    or not 0 <= dp < data_parallel_size or not 0 <= tp < tensor_parallel_size
+                    or pid in workers or (dp, tp) in workers.values()):
+                raise ServiceProbeError("invalid or duplicate DP worker topology")
+            workers[pid] = dp, tp
+        replicas = {rank: [] for rank in range(data_parallel_size)}
+        for event in records:
+            worker = workers.get(event.get("pid"))
+            if worker is not None:
+                dp, tp = worker
+                if event.get("rank") is not None and event["rank"] != tp:
+                    raise ServiceProbeError("worker TP rank differs from its DP topology")
+                replicas[dp].append(event)
+        reports = {str(dp): evaluate_telemetry(rows, tensor_parallel_size=tensor_parallel_size,
+                   expected_layers=expected_layers, require_mtp=require_mtp) for dp, rows in replicas.items()}
+        errors = [f"DP {dp} {message}" for dp, report in reports.items() for message in report["errors"]]
+        return {"status": "failed" if errors else "passed", "errors": errors,
+                "replicas": reports, "event_count": len(records)}
     expected_ranks = set(range(tensor_parallel_size))
     errors, details = [], {}
     observed_ranks = {r["rank"] for r in records if type(r.get("rank")) is int}
@@ -910,8 +944,9 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
         report["devices"] = config["devices"]
         report["target_config_sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
         tp_size = config.get("tensor_parallel_size")
-        if tp_size not in (2, 4) or config.get("data_parallel_size") != 1:
-            raise ServiceProbeError("this acceptance probe requires TP2 or TP4 with DP1")
+        dp_size = config.get("data_parallel_size", 1)
+        if any(type(size) is not int or size <= 0 for size in (tp_size, dp_size)):
+            raise ServiceProbeError("this acceptance probe requires positive TP and DP")
         if config.get("compilation_config", {}).get("cudagraph_mode") != "FULL_DECODE_ONLY":
             raise ServiceProbeError("target graph mode must remain FULL_DECODE_ONLY")
         speculative = config.get("speculative_config", {})
@@ -941,11 +976,16 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
             metrics_before = parse_mtp_metrics(metrics_before_text)
             request_limit = _positive_time(config, "service_request_timeout_seconds", 300)
             for length in lengths:
-                record = completion(server, config, tokenizer, length, label=f"serial-{length}",
-                                    timeout=_remaining(deadline, request_limit), prompt_ids=prompts[length])
-                report["requests"].append(record)
-                atomic_json(output, report)
-                _terminal(f"[oscar] service request complete prompt={length} generated={record['completion_tokens']}")
+                # Target one short request per dense replica. Longer probes
+                # keep their normal vLLM routing and request counts.
+                for dp in range(dp_size) if dp_size > 1 and length == lengths[0] else (None,):
+                    label = f"serial-{length}" if dp is None else f"serial-{length}-dp{dp}"
+                    record = completion(server, config, tokenizer, length, label=label,
+                                        timeout=_remaining(deadline, request_limit), prompt_ids=prompts[length],
+                                        dp_index=dp)
+                    report["requests"].append(record)
+                    atomic_json(output, report)
+                    _terminal(f"[oscar] service request complete prompt={length} generated={record['completion_tokens']}")
             if not serve and not correctness_only:
                 pool = ThreadPoolExecutor(max_workers=4)
                 futures = []
@@ -972,7 +1012,8 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
                 server.check_alive()
                 time.sleep(0.2)
             records = read_telemetry(server.trace_dir)
-            report["telemetry"] = evaluate_telemetry(records, tensor_parallel_size=tp_size, expected_layers=expected_layers)
+            report["telemetry"] = evaluate_telemetry(records, tensor_parallel_size=tp_size,
+                                                      data_parallel_size=dp_size, expected_layers=expected_layers)
             atomic_json(log_dir / "telemetry_records.json", records)
             if report["mtp"]["status"] != "passed" or report["telemetry"]["status"] != "passed":
                 raise ServiceProbeError(f"HTTP completed, but mandatory TP{tp_size}/FULL/graph/MTP evidence did not pass")
