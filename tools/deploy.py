@@ -112,6 +112,7 @@ def _bf16_plan(config_path: Path, log_dir: Path, config: dict):
         ("bf16-correctness-gates", [sys.executable, "-m", "tools.observe_serve",
             "--config", str(config_path), "--variant", "candidate", "--probe-only",
             "--attention-opts", attention_opts, "--current-fia", config["current_fia_mode"],
+            *([] if config.get("experimental_c16_task_prefilter") else ["--disable-c16-task-prefilter"]),
             "--log-dir", str(log_dir / "bf16-correctness")]),
         ("service-probe", [sys.executable, "-m", "tools.service_probe", "--config", str(config_path),
             "--correctness-only", "--log-dir", str(log_dir / "service-probe"),
@@ -205,7 +206,8 @@ def main(argv=None) -> int:
         require_model = not args.plan and args.only in {None, "prepare-rotations", "native-synthetic", "service-probe"}
         config = apply_model_options(config, args, require_model=require_model)
         config = variant_config(config, args.variant or (None if args.only else "candidate"),
-                                attention_opts=args.attention_opts, current_fia=args.current_fia)
+                                attention_opts=args.attention_opts, current_fia=args.current_fia,
+                                disable_c16_task_prefilter=args.disable_c16_task_prefilter)
         if args.plan and args.only not in {"environment", "runtime-readiness"}:
             from .device_config import validate_placement
             validate_placement(config)

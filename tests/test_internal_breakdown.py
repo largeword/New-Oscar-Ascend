@@ -64,6 +64,9 @@ def generated(tmp_path_factory):
 
 def test_generated_clones_cover_current_kernel_routes(generated):
     data,target=generated
+    c16 = (target / 'attention_cv_official_pipeline_cluster16.cpp').read_text()
+    header = c16.split('uint32_t TaskHeaderMask(', 1)[1].split('void LoadTask(', 1)[0]
+    assert 'Scope diagScope(timer,oscar_internal::TaskMetadata,oscar_internal::None)' in header
     assert len(data['sources'])==9 and len(data['operators'])==11
     assert len(set(data['operators']))==11
     for name in ('attention_cv_official_decode_out','attention_cv_official_decode_q1_out',

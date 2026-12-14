@@ -118,6 +118,55 @@ static_assert(kCubeConfig.shareL1Size+256*1024<=AscendC::TOTAL_L1_SIZE,
     return replace(source, '  TPipe pipe;CubeMatmul mm;', '  TPipe pipe;CubeMatmul mm;TBuf<TPosition::B1> residentB;')
 
 
+def task_prefilter(source: str) -> str:
+    """C16 pass one only. The task ABI is 16 int64s with qcount in slot 1."""
+    source = replace(source, '  TBuf<TPosition::VECCALC> taskBuf,packedBuf,',
+                     '  TBuf<TPosition::VECCALC> taskBuf,headerBuf,packedBuf,')
+    source = replace(source, '      pipe.InitBuffer(taskBuf,128);',
+                     '      pipe.InitBuffer(headerBuf,128);\n      pipe.InitBuffer(taskBuf,128);')
+    # Count all sixteen existing stats slots, not just the first member.
+    source = replace(source, '(2*kLaneRows+2*kHalfRows)*4+kHistoryHalfKv*8*4+128;',
+                     '(16*2*kLaneRows+2*kHalfRows)*4+kHistoryHalfKv*8*4+128+128;')
+    source = replace(source, 'kUbBytes==157760', 'kUbBytes==165568')
+    source = replace(source, '''      for(int64_t token=tokenBegin;token<Min64(tokenBegin+scheduleTile,g.tokens);++token) {
+        const int64_t id=schedule.TaskId(workId,token);
+        LoadTask(id);''', '''      const int64_t tokenEnd=Min64(tokenBegin+scheduleTile,g.tokens);
+      const uint32_t mask=TaskHeaderMask(schedule.TaskId(workId,tokenBegin),perToken,
+          static_cast<int32_t>(tokenEnd-tokenBegin));
+      for(int64_t token=tokenBegin;token<tokenEnd;++token) {
+        const int64_t id=schedule.TaskId(workId,token);
+        if((mask & (1U<<(token-tokenBegin)))==0) {
+          if ASCEND_IS_AIV {PublishStatus(id,0);}
+          continue;
+        }
+        LoadTask(id);''')
+    return replace(source, '  __aicore__ void LoadTask(int64_t id) {', '''  // Each work item owns up to four consecutive tokens in one segment.
+  // Only exact zero bypasses LoadTask. Signed sentinels and malformed
+  // leaders still need every field, including the original error priority.
+  __aicore__ uint32_t TaskHeaderMask(int64_t firstId,int64_t perToken,int32_t count) {
+    if(!(g.optimizationMask&16) || perToken<1 || perToken>16384)return 0xFU;
+    uint32_t mask=0;
+    if ASCEND_IS_AIC {
+      for(int32_t i=0;i<count;++i) {
+        if(taskGm.GetValue((firstId+i*perToken)*16+1)!=0)mask|=1U<<i;
+      }
+    } else {
+      // One 32-byte block per header. The GM gap excludes the copied block.
+      auto headers=headerBuf.Get<int64_t>();
+      DataCopyParams copy{static_cast<uint16_t>(count),1,
+          static_cast<uint16_t>(count==1?0:4*perToken-1),0};
+      DataCopy(headers,taskGm[firstId*16],copy);
+      Fence<HardEvent::MTE2_S>();
+      for(int32_t i=0;i<count;++i) {
+        if(headers.GetValue(i*4+1)!=0)mask|=1U<<i;
+      }
+      Fence<HardEvent::S_MTE2>();
+    }
+    return mask;
+  }
+  __aicore__ void LoadTask(int64_t id) {''')
+
+
 def candidate(size: int, *, resident=False) -> str:
     if resident and size != 4:
         raise ValueError('C16 already has its own resident B schedule')
@@ -135,6 +184,12 @@ def candidate(size: int, *, resident=False) -> str:
     source = replace(source, 'static_cast<int32_t>(optimizationMask));',
                      'static_cast<int32_t>(optimizationMask),static_cast<int32_t>(lazyAccInit));')
     source = lazy_state(source)
+    if size == 16:
+        return HEADER.replace('GM/UB unchanged', 'GM unchanged') + """// Archive #129/#145/#154/#157/#164/#172, startup D.4:
+// (1) First-pass history task scan. (2) No restoration of the full KV history.
+// (3) Read four device headers at most, keep ownership, status and math intact.
+// (4) Dedicated 128 B per AIV, no additional GM or host synchronization.
+""" + task_prefilter(source)
     if resident:
         source = resident_b(source)
     return HEADER + source
@@ -142,6 +197,9 @@ def candidate(size: int, *, resident=False) -> str:
 
 def binding() -> str:
     source = perf_binding().replace('official_perf_cluster', 'official_pipeline_cluster')
+    source = replace(source, 'optimizationMask<=15,"optimization_mask must be in [0,15]"',
+                     'optimizationMask<=(ClusterSize==16?31:15),'
+                     '"optimization_mask outside supported range for cluster size ",ClusterSize')
     source = replace(source, 'int64_t optimizationMask) {', 'int64_t optimizationMask,bool lazyAccInit) {')
     source = replace(source, 'static_cast<uint32_t>(optimizationMask));',
                      'static_cast<uint32_t>(optimizationMask),static_cast<uint32_t>(lazyAccInit));')

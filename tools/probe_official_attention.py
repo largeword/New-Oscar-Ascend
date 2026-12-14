@@ -36,6 +36,7 @@ SOURCE_PATHS = (
  'csrc/kernels/attention_cv_official_pipeline_cluster16.cpp',
  'csrc/kernels/attention_cv_official_resident_cluster4.cpp',
  'csrc/include/oscar_official_pipeline_cluster_launch.h', 'csrc/official_pipeline_attention_bindings.cpp',
+ 'tools/generate_cluster_pipeline_attention.py',
  'csrc/kernels/attention_cv_official_perf_cluster4.cpp',
  'csrc/kernels/attention_cv_official_perf_cluster16.cpp',
  'csrc/include/oscar_official_perf_cluster_launch.h', 'csrc/official_perf_attention_bindings.cpp',
@@ -574,6 +575,18 @@ def grouped_rotation_gate(torch, ops, device, cores, tp):
             'changed_input_replay': 'passed', 'stable_addresses': True}
 
 
+def _attention_bundle(config, operators):
+    from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
+    return {
+        'optimization_mask': cluster_optimization_mask(config),
+        'c16_optimization_mask': cluster_optimization_mask(config, operators['c16']),
+        'merge_bf16_output': config.get('experimental_merge_bf16_output', False),
+        'inverse_copy_elision': config.get('experimental_inverse_copy_elision', False),
+        'c4_resident_kv': config.get('experimental_c4_resident_kv', False),
+        'lazy_acc_init': config.get('experimental_cluster_lazy_acc_init', False),
+    }
+
+
 def validate_evidence(report, config=None):
     from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
     operators = operators_for_config(config)
@@ -590,12 +603,7 @@ def validate_evidence(report, config=None):
         bad.append(f'tp{tp}_grouped_rotation')
     if config is not None and report.get('runtime_precision') != runtime_precision(config):
         bad.append('runtime_precision')
-    if config is not None and report.get('attention_bundle') != {
-            'optimization_mask':cluster_optimization_mask(config),
-            'merge_bf16_output':config.get('experimental_merge_bf16_output',False),
-            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False),
-            'c4_resident_kv':config.get('experimental_c4_resident_kv',False),
-            'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)}:
+    if config is not None and report.get('attention_bundle') != _attention_bundle(config, operators):
         bad.append('attention_bundle')
     if config is not None and config.get('experimental_merge_bf16_output',False):
         parity = report.get('merge_bf16_parity',{})
@@ -628,12 +636,13 @@ def validate_evidence(report, config=None):
     rows, plan = report.get('cases', []), case_plan()
     if len(rows) != len(plan): return bad + ['complete_case_plan']
     for row, case in zip(rows, plan):
-        if config is not None and (row.get('optimization_mask') != cluster_optimization_mask(config)
+        operator = operators[case['family']]
+        if config is not None and (row.get('optimization_mask') != cluster_optimization_mask(config, operator)
                 or row.get('lazy_acc_init',False) != config.get('experimental_cluster_lazy_acc_init',False)
                 or row.get('merge_bf16_output') != config.get('experimental_merge_bf16_output',False)):
             bad.append(case['shape'].name + '.attention_bundle')
         if any(row.get(k) != v for k, v in {'case': case['shape'].name, 'family': case['family'],
-                'operator': operators[case['family']], 'prepare_operator':PREPARE,
+                'operator': operator, 'prepare_operator':PREPARE,
                 'dequant_mode': case['dequant_mode'], 'status': 'passed'}.items()):
             bad.append(case['shape'].name + '.identity')
         tasks = (case['shape'].padded_tokens or sum(case['shape'].qlens)) * case['shape'].kv_heads * 3 * case['shape'].splits
@@ -656,7 +665,6 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     load_acceptance(); config_path = Path(config_path).resolve(); config = json.loads(config_path.read_text())
     from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask, validate_attention_bundle
     validate_attention_bundle(config)
-    mask = cluster_optimization_mask(config)
     merge_bf16 = config.get('experimental_merge_bf16_output', False)
     operators = operators_for_config(config)
     if (config.get('experimental_official_math') is not True or config.get('experimental_aligned_math') is not True
@@ -687,7 +695,8 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         projection = stride_rotation_gate(torch, device)
     rows = []
     for case in case_plan():
-        case = {**case, 'operator': operators[case['family']], 'optimization_mask':mask,
+        operator = operators[case['family']]
+        case = {**case, 'operator': operator, 'optimization_mask': cluster_optimization_mask(config, operator),
                 'merge_bf16_output':merge_bf16,
                 'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)}
         row = run_case(torch, torch.ops.oscar_ascend_ops, case, device, cores); rows.append(row)
@@ -697,10 +706,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         raise RuntimeError('official source/config changed during device gate')
     report = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT, 'slot_bytes': 144,
         'merge_bf16_parity':merge_parity,
-        'attention_bundle':{'optimization_mask':mask, 'merge_bf16_output':merge_bf16,
-                            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False),
-                            'c4_resident_kv':config.get('experimental_c4_resident_kv',False),
-                            'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)},
+        'attention_bundle': _attention_bundle(config, operators),
         'runtime_precision': runtime_precision(config), 'strided_projection': projection,
         'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),

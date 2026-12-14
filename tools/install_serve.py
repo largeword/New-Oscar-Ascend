@@ -12,7 +12,8 @@ import sys
 from .deploy import plan as deploy_plan
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
-from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
+from .serving_variants import (add_attention_options, c16_task_prefilter_log, variant_config,
+                               variant_features, runtime_feature_summary)
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +67,8 @@ def main(argv=None, *, serve=None, native=False) -> int:
         if args.diagnose_trap:
             config["diagnose_guard"] = True
         config = variant_config(config, "native" if native else args.variant,
-                                current_fia=selected_fia, attention_opts=args.attention_opts)
+                                current_fia=selected_fia, attention_opts=args.attention_opts,
+                                disable_c16_task_prefilter=args.disable_c16_task_prefilter)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.
@@ -183,6 +185,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
     status["status"] = "serving"
     atomic_json(log_dir / "status.json", status)
     if variant == "candidate":
+        print(c16_task_prefilter_log(config), flush=True)
         from oscar_ascend.attention_receipt import prepare_run
         prepare_run(log_dir, env, config)
     terminal_line("[oscar] build complete; starting formal service in the foreground")

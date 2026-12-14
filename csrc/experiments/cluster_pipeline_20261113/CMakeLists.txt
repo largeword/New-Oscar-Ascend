@@ -1,4 +1,6 @@
-# Archive #126/#145/#148/#154/#164/#172: real CPU-debug, no NPU/timing.
+# Archive #126/#129/#145/#148/#154/#157/#164/#172/#175: real CPU-debug only.
+# D.4: test the C16 descriptor scan, keep bounded KV tiles, leave the old
+# full restore and store paths untouched, and compare bytes without timing.
 cmake_minimum_required(VERSION 3.18)
 project(oscar_cluster_pipeline_pair LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -14,16 +16,18 @@ foreach(family control pipeline resident)
   if(family STREQUAL control)
     set(c4 official_perf)
     set(c16 official_perf)
+    set(mask_limit 15)
     set(extra_declarations "int32_t")
     set(extra_arguments "optimizationMask")
   else()
     set(c4 official_${family})
     set(c16 official_pipeline)
+    set(mask_limit "(mode==\"c16\"?31:15)")
     set(extra_declarations "int32_t,int32_t")
     set(extra_arguments "optimizationMask,lazyAccInit")
   endif()
   string(REPLACE "int64_t,float,int32_t\nextern" "int64_t,float,int32_t,${extra_declarations}\nextern" body "${body}")
-  string(REPLACE "    const float scale=" "    const char* maskText=std::getenv(\"OSCAR_TEST_OPT_MASK\");\n    const int32_t optimizationMask=maskText?std::stoi(maskText):15;\n    const char* lazyText=std::getenv(\"OSCAR_TEST_LAZY_ACC\");\n    const int32_t lazyAccInit=lazyText?std::stoi(lazyText):1;\n    if(optimizationMask<0 || optimizationMask>15 || lazyAccInit<0 || lazyAccInit>1)throw std::runtime_error(\"invalid ablation flags\");\n    const float scale=" body "${body}")
+  string(REPLACE "    const float scale=" "    const char* maskText=std::getenv(\"OSCAR_TEST_OPT_MASK\");\n    const int32_t optimizationMask=maskText?std::stoi(maskText):15;\n    const char* lazyText=std::getenv(\"OSCAR_TEST_LAZY_ACC\");\n    const int32_t lazyAccInit=lazyText?std::stoi(lazyText):1;\n    if(optimizationMask<0 || optimizationMask>${mask_limit} || lazyAccInit<0 || lazyAccInit>1)throw std::runtime_error(\"invalid ablation flags\");\n    const float scale=" body "${body}")
   string(REPLACE "splits,scale,dequantMode)" "splits,scale,dequantMode,${extra_arguments})" body "${body}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cluster_${family}.cpp" "${body}")
   add_executable(oscar_cluster_pipeline_${family} "${CMAKE_CURRENT_BINARY_DIR}/cluster_${family}.cpp"

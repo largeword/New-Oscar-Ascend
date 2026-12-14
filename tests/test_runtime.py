@@ -570,7 +570,7 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
 
         def _perf_attention(self,name,args):
             from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
-            assert _bundle is not None and args[-1] == cluster_optimization_mask(_bundle)
+            assert _bundle is not None and args[-1] == cluster_optimization_mask(_bundle, name)
             self._official_attention(name,True,args[:-1])
 
         def attention_cv_official_perf_cluster4_out(self,*args):self._perf_attention("attention_cv_official_perf_cluster4_out",args)

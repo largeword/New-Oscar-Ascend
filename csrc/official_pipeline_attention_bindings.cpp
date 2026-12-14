@@ -196,7 +196,7 @@ void AttentionStripedCluster(const at::Tensor& query,const at::Tensor& queryRot,
     at::Tensor lse,at::Tensor status,at::Tensor workspace,at::Tensor clusterStats,int64_t blockTokens,
     int64_t blocks,int64_t ssmOffset,int64_t pageStride,int64_t sink,
     int64_t recent,int64_t speculative,int64_t splits,double scale,int64_t dequantMode,int64_t cores,int64_t optimizationMask,bool lazyAccInit) {
-  TORCH_CHECK(optimizationMask>=0 && optimizationMask<=15,"optimization_mask must be in [0,15]");
+  TORCH_CHECK(optimizationMask>=0 && optimizationMask<=(ClusterSize==16?31:15),"optimization_mask outside supported range for cluster size ",ClusterSize);
   Check(query,query,at::kBFloat16,"query");Check(queryRot,query,at::kBFloat16,"query_rot");
   Check(currentKey,query,at::kBFloat16,"current_key");
   Check(currentValue,query,at::kBFloat16,"current_value");

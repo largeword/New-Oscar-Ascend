@@ -57,7 +57,7 @@ def without_finite_candidate(path, source):
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
     if path == 'csrc/kernels/attention_cv_official_decode.cpp':
         source = transform(source, reverse=True)
-    for fixture in ('partition_starts_host_overlay', 'current_fia_host_overlay', 'tp_rotation_host_overlay',
+    for fixture in ('c16_task_prefilter_host_overlay', 'partition_starts_host_overlay', 'current_fia_host_overlay', 'tp_rotation_host_overlay',
                     'attention_port_host_overlay', 'attention_pipeline_host_overlay',
                     'attention_bundle_host_overlay'):
         overlay = json.loads((ROOT / 'tests/fixtures' / f'{fixture}.json').read_text())

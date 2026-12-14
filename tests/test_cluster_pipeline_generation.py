@@ -30,8 +30,29 @@ def test_arithmetic_guards_and_independent_path_unchanged(size, resident):
     old, new = control(size), candidate(size, resident=resident)
     for name in ('Softmax', 'Unpack', 'LoadQueries', 'LoadQueriesBatched', 'PublishRows',
                  'PublishRowsBatched', 'PublishStatus', 'VectorTask', 'LoadClusterKv',
-                 'SpillState', 'RestoreState', 'IsClusterMember', 'Process'):
+                 'SpillState', 'RestoreState', 'IsClusterMember', 'LoadTask'):
         assert method(new, name) == method(old, name), name
+    process = method(new, 'Process')
+    if size == 16:
+        # Reverse only the new first-pass header read and zero-count fast path.
+        # Keep checking the entire rest of Process, including all of pass two.
+        header = """      const int64_t tokenEnd=Min64(tokenBegin+scheduleTile,g.tokens);
+      const uint32_t mask=TaskHeaderMask(schedule.TaskId(workId,tokenBegin),perToken,
+          static_cast<int32_t>(tokenEnd-tokenBegin));
+      for(int64_t token=tokenBegin;token<tokenEnd;++token) {
+        const int64_t id=schedule.TaskId(workId,token);
+        if((mask & (1U<<(token-tokenBegin)))==0) {
+          if ASCEND_IS_AIV {PublishStatus(id,0);}
+          continue;
+        }"""
+        assert process.count(header) == 1
+        process = process.replace(header, """      for(int64_t token=tokenBegin;token<Min64(tokenBegin+scheduleTile,g.tokens);++token) {
+        const int64_t id=schedule.TaskId(workId,token);""")
+        assert 'pipe.InitBuffer(headerBuf,128)' in new
+        assert 'kUbBytes==165568 && kUbBytes<=184*1024' in new
+    else:
+        assert 'TaskHeaderMask' not in new and 'headerBuf' not in new
+    assert process == method(old, 'Process')
     old_cluster, new_cluster = method(old, 'VectorCluster'), method(new, 'VectorCluster')
     # Preserve final atomic readback, normalization, publication and completion.
     final = old_cluster[old_cluster.index('    // No final next-KV token;'):]
@@ -70,4 +91,4 @@ def test_uniform_abi_has_exactly_three_variants():
     assert len(kernels) == 3
     binding = next(text for path, text in generated.items() if path.name == 'official_pipeline_attention_bindings.cpp')
     assert binding.count('bool lazy_acc_init) -> ()') == 3
-    assert 'optimization_mask must be in [0,15]' in binding
+    assert 'optimizationMask>=0 && optimizationMask<=(ClusterSize==16?31:15)' in binding

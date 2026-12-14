@@ -128,6 +128,7 @@ CV_SCOPES = {
     "Init": ("oscar_internal::InitPhase", "None"),
     "Process": ("oscar_internal::ProcessOther", "None"),
     "LoadTask": ("oscar_internal::TaskMetadata", "None"),
+    "TaskHeaderMask": ("oscar_internal::TaskMetadata", "None"),
     "IsClusterMember": ("oscar_internal::TaskMetadata", "None"),
     "LoadQueries": ("oscar_internal::QueryLoad", "Store"),
     "LoadPacked": ("oscar_internal::HistoryLoad", "Load"),
