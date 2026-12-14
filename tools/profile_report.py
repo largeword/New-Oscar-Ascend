@@ -418,17 +418,24 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
             lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} {_window_times(w)}")
     for cw in results['oscar']['windows']:
         matches = [w for w in results['baseline']['windows'] if w['window']==cw['window']]
-        if len(matches) > 1:
-            matches = [w for w in matches if w.get('device_id') == cw.get('device_id')]
+        peers = [w for w in results['oscar']['windows'] if w['window']==cw['window']]
+        device = cw.get('device_id')
+        if len(matches) > 1 or len(peers) > 1:
+            matches = [w for w in matches if device is not None and w.get('device_id') == device]
+            if len(matches) != 1 or sum(w.get('device_id') == device for w in peers) != 1:
+                lines.append(f"UNPAIRED {cw['window']} device={device} no unique device match")
+                continue
         bw = matches[0] if len(matches) == 1 else None
         if bw:
             from tools.profile_engines import compare_placement
+            devices = f"device={device} baseline_device={bw.get('device_id')}"
+            cw['baseline_device_id'] = bw.get('device_id')
             cw['placement_comparison'] = compare_placement(cw.get('placement', {}), bw.get('placement', {}))
-            lines.append('PLACEMENT_COMPARE exact shape/dtype/format evidence retained; role/mode matching unverified; no inferred Cube requirement.')
+            lines.append(f'PLACEMENT_COMPARE {devices} exact shape/dtype/format evidence retained; role/mode matching unverified; no inferred Cube requirement.')
         if bw and cw['window'] != 'native' and cw['task_sum_ms'] is not None and bw['task_sum_ms'] is not None:
             names = set(bw['families']) | set(cw['families'])
             delta = {n:round(cw['families'].get(n,0)-bw['families'].get(n,0),3) for n in names}
-            lines.append('FAMILY_DELTA '+cw['window']+' '+json.dumps(delta))
+            lines.append(f"FAMILY_DELTA {cw['window']} {devices} "+json.dumps(delta))
     for label, result in results.items():
         for w in result['windows']:
             if w['task_sum_ms'] is None:

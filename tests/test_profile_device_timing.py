@@ -12,6 +12,35 @@ Q1 = 'oscar_attention_cv_official_decode_q1_kernel'
 BF16 = 'oscar_attention_cv_bf16_decode_kernel'
 
 
+@pytest.mark.parametrize('devices,base_devices,expected', [
+    ([0, 1], [0], {0: 0}),
+    ([1], [0, 1], {1: 1}),
+    ([0, 1], [1, 0], {0: 0, 1: 1}),
+    ([4], [0], {4: 0}),
+])
+def test_comparison_matches_unambiguous_devices(tmp_path, devices, base_devices, expected):
+    from tools.profile_report import compare
+
+    candidate = tmp_path / 'candidate'
+    baseline = tmp_path / 'baseline'
+    for root, ids in ((candidate, devices), (baseline, base_devices)):
+        export(root, True).write_text(
+            'Name,Duration(ms),Start Time(ms),Device Id\n'
+            + ''.join(f'{Q4},{device + 1},10,{device}\n' for device in ids))
+    text = compare(candidate, baseline)
+    rows = json.loads((candidate / 'profile-comparison.json').read_text())['oscar']['windows']
+    assert len(rows) == len(devices)
+    assert text.count('FAMILY_DELTA') == len(expected)
+    for row in rows:
+        device = int(row['device_id'])
+        assert ('placement_comparison' in row) == (device in expected)
+        if device in expected:
+            assert row['baseline_device_id'] == str(expected[device])
+            assert f'FAMILY_DELTA decode device={device} baseline_device={expected[device]}' in text
+        else:
+            assert f'UNPAIRED decode device={device}' in text
+
+
 def export(root, managed):
     if managed:
         source = root / 'profiles/rank0/decode'
