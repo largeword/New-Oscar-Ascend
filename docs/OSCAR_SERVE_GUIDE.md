@@ -6,10 +6,10 @@
 
 ## 一、安装方式（一步完成依赖安装 + 算子编译 + 插件注册）
 
-使用以下命令获取支持单机多副本的分支。
+使用以下命令获取支持单机多副本的发布分支：
 
 ```bash
-git clone -b feature/zby-offload0.30 https://github.com/largeword/new_oscar_ascend.git
+git clone -b vllm-v0.30-release https://github.com/largeword/new_oscar_ascend.git
 cd new_oscar_ascend
 ```
 
@@ -51,8 +51,8 @@ pip install --no-build-isolation -e .
 ---
 
 ## 二、新增 CLI 参数与全部默认值
-安装后运行 `vllm serve --help=all` 可查看 `OscarConfig` 参数组。
-安装插件后，运行 `vllm serve --help` 即可看到新增的 `OscarConfig` 参数组：
+
+安装插件后，运行 `vllm serve --help=all`（或 `vllm serve --help=OscarConfig`）即可查看新增的 `OscarConfig` 参数组：
 
 | CLI 参数 | 默认值 | 说明 |
 |---|---|---|
