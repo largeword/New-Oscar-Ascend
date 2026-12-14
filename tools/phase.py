@@ -257,10 +257,13 @@ def live_log(path: Path, *, mode: str | None = None):
 
             try:
                 while True:
+                    # Only an EOF observed after the writer's final flush is
+                    # definitive. The writer may stop during an empty read.
+                    draining = stopped.is_set()
                     chunk = reader.read(65536)
                     if chunk:
                         forward(decoder.decode(chunk))
-                    elif stopped.is_set():
+                    elif draining:
                         forward(decoder.decode(b"", final=True), final=True)
                         return
                     else:

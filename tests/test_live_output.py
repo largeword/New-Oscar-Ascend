@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import threading
 
 import pytest
 
@@ -130,6 +131,44 @@ def test_compact_terminal_keeps_summary_and_traceback_while_log_stays_complete(
     assert "RuntimeError: device phase failed" in terminal
     assert "INFO routine startup" in disk
     assert "RuntimeError: device phase failed" in disk
+
+
+@pytest.mark.parametrize("mode", ["compact", "full"])
+def test_mirror_drains_writes_between_first_eof_and_stop(tmp_path, capsys, monkeypatch, mode):
+    """Archive #94/#95/#125. Hold the first empty read until the writer flushes."""
+    path = tmp_path / "last-line.log"
+    first_eof = threading.Event()
+    writer_stopped = threading.Event()
+    original_open = Path.open
+    original_join = threading.Thread.join
+
+    def open_log(self, *args, **kwargs):
+        stream = original_open(self, *args, **kwargs)
+        if self == path and args == ("rb",):
+            read = stream.read
+
+            def delayed_read(size):
+                chunk = read(size)
+                if not chunk and not first_eof.is_set():
+                    first_eof.set()
+                    assert writer_stopped.wait(3)
+                return chunk
+
+            stream.read = delayed_read
+        return stream
+
+    def join(worker, *args, **kwargs):
+        if worker.name == "oscar-log-last-line":
+            writer_stopped.set()
+        return original_join(worker, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_log)
+    monkeypatch.setattr(threading.Thread, "join", join)
+    message = "[oscar] SYNTHETIC_MIXED done status=measured"
+    with phase.live_log(path, mode=mode) as stream:
+        assert first_eof.wait(3)
+        stream.write(message)
+    assert capsys.readouterr().out.strip() == path.read_text() == message
 
 
 @pytest.mark.parametrize("variant", ["native_interleaved", "oscar_single"])
