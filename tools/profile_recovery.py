@@ -10,12 +10,13 @@ import sys
 
 
 def exports_ready(source):
+    from tools.profile_engines import task_exports
     outputs = list(Path(source).rglob('ASCEND_PROFILER_OUTPUT'))
-    if len(outputs) != 1:
+    if len(outputs) != 1 or len(task_exports(source)) != 1:
         return False
     output = outputs[0]
     try:
-        for name in ('kernel_details.csv', 'op_statistic.csv', 'api_statistic.csv'):
+        for name in ('op_statistic.csv', 'api_statistic.csv'):
             with (output/name).open() as stream:
                 rows = csv.reader(stream)
                 if not next(rows, None) or not next(rows, None):

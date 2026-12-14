@@ -1,10 +1,13 @@
 """Measured placement enrichment, independent of the frozen timer parser."""
 import csv
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
+from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 
-from tools.summarize_timer import parse_csv, _canon, _identity
+from tools.summarize_timer import (_UNIT_MS, _base, _canon, _counter, _identity,
+                                   _num, _unit, classify_kernel)
 
 _ENGINES = {"aicore": "AI_CORE", "aivectorcore": "AI_VECTOR_CORE",
             "aivector": "AI_VECTOR_CORE", "mixaic": "MIX_AIC",
@@ -30,24 +33,93 @@ def engine_fields(raw):
             "expected_engine": None, "expected_evidence": "not supplied"}
 
 
-def read_tasks(path, missing=None):
-    """Join enrichment by exact CSV row, preserving skipped-row alignment."""
-    tasks = parse_csv(path, missing)
-    by_row = {task["row"]: task for task in tasks}
+def _task_rows(path, missing, *, aicpu_only=False):
+    """Read one device task at a time, preferring explicit kernel and task fields.
+
+    Resolve column names once per file. Epoch timestamps lose sub-microsecond
+    accuracy if converted directly to float milliseconds, so keep integer ns
+    alongside the legacy ms field used by trace correlation.
+    """
+    summary = Path(path).name.startswith('op_summary')
     try:
         with Path(path).open(encoding="utf-8-sig", newline="") as handle:
-            for index, raw in enumerate(csv.DictReader(handle), 2):
-                if index in by_row:
-                    by_row[index]["placement"] = engine_fields({k: v for k, v in raw.items() if k is not None})
-    except (OSError, csv.Error, UnicodeError):
-        pass  # The base parser already records failures.
-    return tasks
+            reader = csv.DictReader(handle)
+            fields = reader.fieldnames or []
+            columns = {_base(k): k for k in fields}
+            counters = [(k, _unit(k)) for k in fields if _counter(k)]
+            placement_keys = [k for k in fields if _canon(k) in _FIELDS]
+
+            def time_field(*aliases):
+                for alias in aliases:
+                    if alias in columns:
+                        key = columns[alias]
+                        return key, _UNIT_MS.get(_unit(key).lower())
+                return None, None
+
+            dur, factor = time_field('taskduration', 'tasktime', 'duration')
+            start, start_factor = time_field('taskstarttime', 'starttime', 'timestamp')
+            if not factor or (summary and not start_factor):
+                missing.append(f'no per-task device time with units: {path}')
+                return
+            for index, raw in enumerate(reader, 2):
+                if aicpu_only and not any(_canon(raw.get(columns.get(k))) == 'aicpu'
+                                          for k in ('tasktype', 'acceleratorcore')):
+                    continue
+                name = next((raw[columns[k]].strip() for k in
+                             ('kernelname', 'name', 'opname', 'operatorname')
+                             if k in columns and _identity(raw[columns[k]]) is not None), None)
+                if not name:
+                    missing.append(f'csv_row_without_name:{path}:{index}')
+                    continue
+                value = raw.get(dur) or ''
+                duration = _num(value) if '%' not in value else None
+                if duration is None or duration < 0 or not isfinite(duration * factor):
+                    missing.append(f'csv_actual_duration_or_unit_missing:{path}:{index}')
+                    continue
+                start_ns = None
+                if start_factor:
+                    try:
+                        timestamp = Decimal((raw.get(start) or '').replace(',', '').strip())
+                        if timestamp.is_finite() and timestamp >= 0 and isfinite(float(timestamp) * start_factor):
+                            start_ns = round(timestamp * round(start_factor * 1e6))
+                    except InvalidOperation:
+                        pass
+                if summary and start_ns is None:
+                    missing.append(f'op_summary_without_task_start:{path}:{index}')
+                    continue
+                kind = next((raw[columns[k]] for k in ('type', 'optype', 'tasktype', 'acceleratorcore')
+                             if k in columns and raw[columns[k]]), '')
+                yield dict(name=name, op_type=kind, duration_ms=duration * factor,
+                           start_ms=start_ns / 1e6 if start_ns is not None else None,
+                           start_ns=start_ns, phase=classify_kernel(name, kind),
+                           task_id=_identity(raw.get(columns.get('taskid'))),
+                           stream_id=_identity(raw.get(columns.get('streamid'))),
+                           device_id=_identity(raw.get(columns.get('deviceid'))),
+                           step_id=_identity(raw.get(columns.get('stepid'))),
+                           attribution='kernel_name', source=str(path), row=index,
+                           placement=engine_fields({k: raw[k] for k in placement_keys}),
+                           counters={k: dict(value=n, unit=unit, raw=raw[k]) for k, unit in counters
+                                     if (n := _num(raw[k])) is not None})
+    except (OSError, csv.Error, UnicodeError) as exc:
+        missing.append(f'csv_read_error:{path}:{type(exc).__name__}')
 
 
-def task_exports(directory):
-    """Prefer kernel details; use per-task op_summary only when absent."""
-    details = sorted(Path(directory).rglob("kernel_details*.csv"))
-    return details if details else sorted(Path(directory).rglob("op_summary*.csv"))
+def read_tasks(path, missing=None):
+    return list(_task_rows(path, missing if missing is not None else []))
+
+
+def task_exports(directory, missing=None):
+    """Prefer usable kernel details. Never add two views of one capture."""
+    for pattern in ('kernel_details*.csv', 'op_summary*.csv'):
+        usable = []
+        for path in sorted(Path(directory).rglob(pattern)):
+            if next(_task_rows(path, deque(maxlen=0)), None) is not None:
+                usable.append(path)
+            elif missing is not None:
+                missing.append(f'empty or invalid device export: {path}')
+        if usable:
+            return usable
+    return []
 
 
 def aicpu_exports(directory, primary=(), missing=None):
@@ -58,45 +130,64 @@ def aicpu_exports(directory, primary=(), missing=None):
     for path in sorted(files):
         if path.resolve() in excluded:
             continue
-        rows.extend(dict(r,placement_source='auxiliary_csv') for r in read_tasks(path,missing)
+        rows.extend(dict(r,placement_source='auxiliary_csv') for r in
+                    _task_rows(path, missing if missing is not None else [], aicpu_only=True)
                     if r['placement']['engine']=='AI_CPU')
     return rows
 
 
 def _identity_key(task):
-    values = tuple(task.get(k) for k in ("device_id", "stream_id", "task_id"))
+    values = tuple(_identity(task.get(k)) for k in ("device_id", "stream_id", "task_id"))
     if any(value is None for value in values) or task.get("start_ms") is None:
         return None
-    return tuple(_identity(value) for value in values) + (round(task["start_ms"], 6),
-        round(task["duration_ms"], 6), task["name"])
+    return values + (round(task["start_ms"], 6), round(task["duration_ms"], 6), task["name"])
 
 
-def audit(tasks, trace_tasks=(), auxiliary_tasks=()):
+def unique_tasks(tasks):
+    """Only collapse exact component identities within a single capture."""
+    rows, seen = [], set()
+    for row in tasks:
+        key = _identity_key(row)
+        if key is not None:
+            placement = row.get('placement', {})
+            detail = tuple((_canon(k), _identity(v)) for k, v in placement.get('raw', {}).items()
+                           if _canon(k) in ('contextid', 'launchid', 'correlationid', 'tasktype', 'acceleratorcore'))
+            identity = (key, row.get('start_ns'), row['duration_ms'], placement.get('engine'), detail)
+            if identity in seen:
+                continue
+            seen.add(identity)
+        rows.append(row)
+    return rows
+
+
+def audit(tasks, trace_tasks=(), auxiliary_tasks=(), *, primary=None):
     """Count CSV evidence and supplement only strictly identified AiCPU tasks.
 
     Mixed AIC/AIV component records remain separate observations, not two logical
     kernel launches. CSV and trace copies with exact identities add time once.
     """
-    rows, duplicates, unidentified, ambiguous = [], 0, 0, 0
+    if primary is None:
+        primary = unique_tasks(tasks)
+    rows, duplicates, unidentified, ambiguous = [], len(tasks) - len(primary), 0, 0
     unresolved=[]
-    seen, csv_keys = set(), defaultdict(list)
-    for source in tasks:
-        row = dict(source)
-        row.setdefault("placement", engine_fields({}))
-        key = _identity_key(row)
-        component = (key, row["placement"]["engine"]) if key is not None else None
-        if component is not None and component in seen:
-            duplicates += 1
-            continue
-        if component is not None:
-            seen.add(component)
-            csv_keys[key].append(row)
+    csv_keys = defaultdict(list)
+    cpu_rows = [source for source in (*auxiliary_tasks, *trace_tasks)
+                if source.get("placement", {}).get("engine") == "AI_CPU"]
+    incomplete = set()
+    for source in primary:
+        row = source if "placement" in source else dict(source, placement=engine_fields({}))
+        if cpu_rows:
+            if row["placement"]["engine"] == "UNKNOWN":
+                row = dict(row)  # auxiliary evidence must not mutate a primary row
+            key = _identity_key(row)
+            if key is not None:
+                csv_keys[key].append(row)
+            else:
+                incomplete.add((row["name"], row.get("start_ms"), row["duration_ms"]))
         rows.append(row)
     supplemented = 0
-    for source in [*auxiliary_tasks,*trace_tasks]:
-        placement = source.get("placement", engine_fields({}))
-        if placement["engine"] != "AI_CPU":
-            continue
+    for source in cpu_rows:
+        placement = source["placement"]
         key = _identity_key(source)
         if key is None:
             unidentified += 1
@@ -113,17 +204,13 @@ def audit(tasks, trace_tasks=(), auxiliary_tasks=()):
                 unresolved.append(source)
             continue
         # An incomplete CSV identity may already represent this task.
-        if any(r["name"] == source["name"] and r.get("start_ms") == source.get("start_ms")
-               and r["duration_ms"] == source["duration_ms"] for r in rows):
+        if (source["name"], source.get("start_ms"), source["duration_ms"]) in incomplete:
             ambiguous += 1
             unresolved.append(source)
             continue
-        component = (key, "AI_CPU")
-        if component in seen:
-            duplicates += 1
-            continue
-        seen.add(component)
-        rows.append(dict(source, placement=placement, placement_source=source.get('placement_source','trace_only')))
+        added = dict(source, placement_source=source.get('placement_source','trace_only'))
+        csv_keys[key].append(added)
+        rows.append(added)
         supplemented += 1
     engines, kernels, cohort_index = {}, {}, {}
     provenance=[];sample_counts=defaultdict(int)
@@ -155,7 +242,7 @@ def audit(tasks, trace_tasks=(), auxiliary_tasks=()):
         cohort['engines'][engine]=cohort['engines'].get(engine,0)+1
         sample_key=(task['name'],signature_key,engine)
         if sample_counts[sample_key]<2:
-            provenance.append({k:task.get(k) for k in ('name','duration_ms','start_ms',
+            provenance.append({k:task.get(k) for k in ('name','duration_ms','start_ms','start_ns',
                 'device_id','stream_id','task_id','source','row','placement','placement_source')})
             sample_counts[sample_key]+=1
     known = sum(v["records"] for k,v in engines.items() if k not in ("UNKNOWN", "CONFLICT", "OTHER"))
