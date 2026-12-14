@@ -16,9 +16,6 @@
 #include "attention_bf16_cast.h"
 // Archive #134/#164/#172, D.4: bound the live score check in dead
 // dequant UB. Preserve row overflow, masked errors and single-repeat casts.
-// Archive #126/#134/#145/#164/#172, D.4: Q1 checks live scores before
-// masking. Reuse dead K/V scratch, preserve row errors, no new DMA or flags.
-#include "attention_c16_softmax_helpers.h"
 #include "attention_range_mask.h"
 #include "attention_official_finite.h"
 #include "../include/oscar_official_decode_launch.h"
@@ -489,33 +486,6 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     else if(lo<=hi0) hi0=static_cast<int32_t>(Max64(hi0,hi));
     else {lo1=lo;hi1=hi;}
   }
-  __aicore__ void CheckQ1Scores(const LocalTensor<float>& scores,int32_t rows) {
-    // Same sufficient bound as attention_official_finite.h, including small
-    // GQA groups. Never include padded -inf rows. One count-mode reduction
-    // replaces one ACC_VAL read per head on ordinary scores.
-    static_assert(kKvRows==256 && kElements>=8*kKvRows);
-    auto dst=naturalBuf.Get<float>(8*8);
-    if ASCEND_IS_AIV {
-      if(rows>1) {
-        const int32_t count=rows*kKvRows;
-        auto work=dequantBuf.Get<float>(8*kKvRows);
-        Abs(work,scores,count);
-        PipeBarrier<PIPE_V>();
-        SetMaskCount();
-        SetVectorMask<float,MaskMode::COUNTER>(count);
-        vcadd(reinterpret_cast<__ubuf__ float*>(dst.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ float*>(work.GetPhyAddr()),1,1,1,8,1);
-        Fence<HardEvent::V_S>();
-        int64_t bits=get_acc_val();
-        const float bound=*reinterpret_cast<float*>(&bits);
-        SetMaskNorm();
-        ResetMask();
-        if(Finite(bound) && bound<=0x1p110F)return;
-      }
-    }
-    // A large magnitude alone is not an error (cancellation is legal).
-    if(!oscar_c16_softmax::FiniteRows256(dst,scores,rows))error=2;
-  }
   __aicore__ void Softmax(int64_t start,int32_t rowBase) {
     auto scores=scoreBuf.Get<float>();
     auto acc=accBuf.Get<float>()[(rowBase-lane*kLaneRows)*D];
@@ -559,31 +529,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const int64_t earliestCut=Max64(Min64(g.sink,context),context+1-g.recent);
     const bool fullyVisibleHistory=kind==0 && jEnd==kKvRows && start>=g.sink &&
         tileEnd<=Min64(context,Min64(earliestCut,earliestPosition+1));
-    if constexpr(OwnerTile==1) {
-      // TaskValid gives one position and <=8 heads. Only lane 0 is active.
-      // In the logical window, sink and recent tokens are adjacent because
-      // cut == tailBegin. All heads therefore see the same single interval.
-      const int64_t begin=kind==0 ? Max64(start,g.sink) : start;
-      const int64_t end=Min64(tileEnd,kind==0 ? earliestCut :
-          (kind==1 ? sinkCount+context-tailBegin : firstPosition+1));
-      if(end<=begin) {
-        Fence<HardEvent::S_V>();
-        Duplicate(scores,kNegativeInfinity,activeRows*kKvRows);
-        Fence<HardEvent::V_S>();
-      } else {
-        CheckQ1Scores(scores,activeRows);
-        if(begin!=start || end!=start+kKvRows) {
-          const int32_t lo=static_cast<int32_t>(begin-start);
-          const int32_t hi=static_cast<int32_t>(end-start);
-          for(int32_t r=0;r<activeRows;++r) {
-            oscar_range_mask::MaskComplement(scores[r*kKvRows],lo,hi,0,0);
-            Fence<HardEvent::V_S>();
-          }
-        } else {
-          Fence<HardEvent::S_V>();
-        }
-      }
-    } else if(fullyVisibleHistory) {
+    if(fullyVisibleHistory) {
       // Next K publication completed before Softmax. Packed next V and
       // pending errors live elsewhere; natural UB is dead until alpha Brcb.
       auto finiteSums=naturalBuf.Get<float>(kHalfRows*8);

@@ -8,7 +8,7 @@ from tools import generate_official_attention as generated
 from tools import official_decode_release as release
 
 
-@pytest.mark.parametrize("group", release.GROUPS, ids=["pages", "cube", "rows", "softmax", "q1"])
+@pytest.mark.parametrize("group", release.GROUPS, ids=["pages", "cube", "rows", "softmax"])
 def test_each_change_is_reversible_and_preserves_every_other_statement(group):
     original = generated.decode()
     candidate = release.transform(original, groups=[group])
@@ -32,10 +32,7 @@ def test_fixed_ownership_and_tail_fill():
     assert "if(activeRows==0)" in source
     assert "DataCopy(scores,work[scoreOffset+rowBase*kKvRows],activeRows*kKvRows);" in source
     assert "Muls(scores,scores,g.scale,activeRows*kKvRows);" in source
-    # Q4, including a one-query tail, retains the original partial visibility
-    # reductions, empty rows and masks. Q1 has a separate differential test.
-    assert "if constexpr(OwnerTile==1)" in source
-    source = release.transform(source, groups=[release.Q1_SCORE], reverse=True)
+    # Include all partial-visibility reductions, empty rows, and masks.
     for start, end in (("if(activeRows<softmaxRows)", "if(fullyVisibleHistory)"),
                        ("const int64_t row=rowBase+r;", "const int32_t block=rowBase-lane*kLaneRows;")):
         assert source[source.index(start):source.index(end)] == original[original.index(start):original.index(end)]
