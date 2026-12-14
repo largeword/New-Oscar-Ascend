@@ -1,6 +1,7 @@
 """Archive #176/#180. Host diagnostic ABI and lifecycle checks."""
 import importlib.util
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 import threading
@@ -10,7 +11,7 @@ import pytest
 from oscar_ascend import internal_breakdown as internal, plugin
 from oscar_ascend.internal_breakdown_schema import (
     ACTORS, HEADER_WORDS, MAX_SAMPLES, PHASES, RECORD_WORDS,
-    STATE_WORDS, V1_PHASES, bank_words, decode_bank,
+    STATE_WORDS, V1_PHASES, V2_PHASES, CV_PHASES, WAIT_PHASES, bank_words, decode_bank,
 )
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -22,7 +23,7 @@ def raw_bank(actor=0, mixed=True, samples=8, node=1):
     core,engine,lane=(actor//3,actor%3,actor%3-1) if mixed else (actor,1,0)
     raw[base:base+2]=[3,1]
     start=base+STATE_WORDS
-    raw[start:start+HEADER_WORDS]=[0x4f534349,2,actor,engine,core,lane,100,80,0,1,
+    raw[start:start+HEADER_WORDS]=[0x4f534349,3,actor,engine,core,lane,100,80,0,1,
                                   2,0,1000,1100,3,node,4,samples,len(PHASES),RECORD_WORDS,int(mixed),0,0,0]
     raw[start+HEADER_WORDS:start+HEADER_WORDS+2]=[80,1]
     return raw
@@ -40,6 +41,8 @@ def test_actor_accounting_and_fixed_graph_stride(actor,mixed):
 
 def test_v1_never_reports_new_phases_and_v2_counts_are_separate():
     raw = raw_bank()
+    raw[STATE_WORDS + 1] = 2
+    raw[STATE_WORDS + 18] = len(V2_PHASES)
     offset = STATE_WORDS + HEADER_WORDS
     raw[offset] = 50
     start = offset + 2 * PHASES.index("header_read")
@@ -106,13 +109,62 @@ def test_generated_clones_cover_current_kernel_routes(generated):
         assert 'diagTicks' in text and source['source_sha256'] in text
         if 'attention_cv' in source['source']:
             for stage in ('diagLoad.Stop()', 'diagMask.Stop()', 'diagTiling.Stop()', 'diagAlpha.Stop()',
-                          'oscar_internal::SoftmaxCompute','oscar_internal::CrossWait'):
+                          'oscar_internal::SoftmaxCompute','oscar_internal::WaitTaskKvWindow'):
                 assert stage in text
     bindings='\n'.join(Path(p).read_text() for p in data['bindings'])
     assert 'TORCH_LIBRARY_FRAGMENT(oscar_internal_ops' in bindings
     assert 'diagTicks.numel()==96*(8+8*128)' in bindings
     assert 'Tensor(z!) diag_ticks, Tensor diag_selector, int diag_node' in bindings
     assert 'status_guard' not in '\n'.join(data['kernels'])
+
+
+def test_cv_phase_slots_match_device_enum_and_never_alias_writer_records():
+    timer = (ROOT / "csrc/experiments/internal_breakdown/timer.h").read_text()
+    enum = timer.split("enum Phase {")[1].split(",kPhases")[0]
+    fields = [item.strip() for item in enum.split(",")]
+    aliases = dict(re.findall(r"(\w+)=(\w+)", timer.split("enum CvPhase {")[1].split("};")[0]))
+    assert len(fields) == len(CV_PHASES) == len(set(CV_PHASES)) == 52
+    assert len(WAIT_PHASES) == 20
+    for name in (*WAIT_PHASES, "precise_window", "precise_current", "bf16_history_kv", "bf16_probability"):
+        symbol = "".join(word.capitalize() for word in name.split("_"))
+        assert fields[CV_PHASES.index(name)] == aliases.get(symbol, symbol)
+    for mixed, expected in [(True, "wait_kv_first"), (False, "quantize")]:
+        raw = raw_bank(mixed=mixed)
+        offset = STATE_WORDS + HEADER_WORDS
+        raw[offset] = 60
+        count = offset + 2 * CV_PHASES.index("wait_kv_first")
+        raw[count:count+2] = [20, 1]
+        result = decode_bank(raw, 8, 3, expected_mixed=mixed)
+        assert result["counters_valid"]
+        assert result["actors"][0]["phase_ticks"][expected] == 20
+        assert not decode_bank(raw, 8, 3, expected_mixed=not mixed)["counters_valid"]
+
+
+def test_cv_site_classification_is_exhaustive_and_rejects_drift(generated):
+    from csrc.experiments.internal_breakdown.generate import split_cv_calls
+    data, directory = generated
+    for name in data["kernels"]:
+        path = Path(name)
+        if not path.name.startswith("attention_cv_"):
+            continue
+        source = path.read_text()
+        assert "oscar_internal::CrossWait" not in source
+        assert "oscar_internal::PreciseCurrent" in source
+        assert "oscar_internal::Bf16HistoryKv" in source
+        assert "oscar_internal::Bf16Probability" in source
+        assert "oscar_internal::WaitKvFirst" in source and "oscar_internal::WaitKvNext" in source
+        if "cluster16" in name:
+            assert "oscar_internal::WaitPReuse" in source and "oscar_internal::WaitPTail" in source
+        elif "cluster4" in name:
+            assert "oscar_internal::WaitPMember" in source
+        else:
+            assert "oscar_internal::WaitHistoryP" in source and "oscar_internal::WaitHistoryPv" in source
+    source_file = ROOT / "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp"
+    original = source_file.read_text()
+    with pytest.raises(ValueError, match="wait anchors changed"):
+        split_cv_calls(original.replace("CrossCoreWaitFlag(kVectorReady);", "", 1), source_file.name)
+    with pytest.raises(ValueError, match="unclassified"):
+        split_cv_calls(original + "\nvoid Unknown() {CrossCoreWaitFlag(kUnknown);}", source_file.name)
 
 
 def test_both_aligned_writers_reach_their_instrumented_launch_once(generated):
@@ -244,7 +296,7 @@ def test_flush_sidecar_per_node_identity_and_report_join(tmp_path):
                  'generation':{'operator_sources':{'op':{'source':'kernel.cpp','source_sha256':'a'*64}}}}
     class Bank:
         def cpu(self):return self
-        def tolist(self):return raw_bank()
+        def tolist(self):return raw_bank(mixed=False)
     value.banks={('op','graph'):Bank()}
     result=internal.Observer.flush(value)
     assert result['nodes'][0]['site_id']=='node-1'

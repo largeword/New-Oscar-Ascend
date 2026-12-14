@@ -66,13 +66,13 @@ def test_real_backend_flush_schema_is_consumed_without_device(tmp_path):
     from oscar_ascend.internal_breakdown_schema import bank_words, STATE_WORDS, HEADER_WORDS, PHASES, RECORD_WORDS
     raw=[0]*bank_words(1);raw[0:2]=[1,1]
     start=STATE_WORDS
-    raw[start:start+10]=[0x4f534349,2,0,0,0,-1,10,8,0,1]
+    raw[start:start+10]=[0x4f534349,3,0,0,0,-1,10,8,0,1]
     raw[start+12:start+21]=[20,30,1,3,2,1,len(PHASES),RECORD_WORDS,1]
     raw[start+HEADER_WORDS]=8;raw[start+HEADER_WORDS+1]=1
     observer=Observer.__new__(Observer)
-    observer.banks={('cluster4','graph'):NS(cpu=lambda:NS(tolist=lambda:raw))}
-    observer.samples=1;observer.epoch=1;observer.nodes={3:dict(node_id=3,op='cluster4',mode='graph')}
-    observer.build={'generation':{'operator_sources':{'cluster4':{'source':'kernel.cpp','source_sha256':'f'*64}}},
+    observer.banks={('attention_cv_official_resident_cluster4_out','graph'):NS(cpu=lambda:NS(tolist=lambda:raw))}
+    observer.samples=1;observer.epoch=1;observer.nodes={3:dict(node_id=3,op='attention_cv_official_resident_cluster4_out',mode='graph')}
+    observer.build={'generation':{'operator_sources':{'attention_cv_official_resident_cluster4_out':{'source':'kernel.cpp','source_sha256':'f'*64}}},
         'source_sha256':{'kernel.cpp':'f'*64},'signature':'a'*64}
     observer.rank=0;observer.pid=1;observer.run_id='fixture';observer.pool_bytes=len(raw)*8
     observer.session=dict(session_id='a',capture_id='b');observer.errors=[];observer.directory=tmp_path/'internal'

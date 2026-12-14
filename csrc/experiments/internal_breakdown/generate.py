@@ -132,7 +132,7 @@ CV_SCOPES = {
     "LoadQueries": ("oscar_internal::QueryLoad", "Store"),
     "LoadPacked": ("oscar_internal::HistoryLoad", "Load"),
     "LoadPackedInto": ("oscar_internal::HistoryLoad", "Load"),
-    "LoadPrecise": ("oscar_internal::PreciseLoad", "Vector"),
+    "LoadPrecise": ("kind==1?oscar_internal::PreciseWindow:oscar_internal::PreciseCurrent", "Vector"),
     "Unpack": ("value?oscar_internal::UnpackV:oscar_internal::UnpackK", "Vector"),
     "PipelineUnpack": ("value?oscar_internal::UnpackV:oscar_internal::UnpackK", "Vector"),
     "PipelinePublishKv": ("oscar_internal::PublishKv", "Store"),
@@ -158,6 +158,77 @@ CV_SCOPES = {
     "CubeCluster": ("oscar_internal::ClusterOther", "None"),
     "VectorCluster": ("oscar_internal::ClusterOther", "None"),
 }
+
+
+def split_cv_calls(text, filename):
+    """Use ordered, function-local anchors. Identical flags have different owners."""
+    waits = {
+        "CubeTask": [
+            ("kVectorReady", "kind==0?WaitTaskKvHistory:kind==1?WaitTaskKvWindow:WaitTaskKvCurrent"),
+            ("kVectorReady", "WaitTaskP"),
+            ("kVectorReady", "WaitTaskConsumed"),
+            ("kVectorReady", "WaitTaskFinal"),
+        ],
+        "VectorTask": [("kCubeReady", "WaitTaskScore"), ("kCubeReady", "WaitTaskPv")],
+    }
+    casts = {
+        "LoadQueries": "Bf16Cast",
+        "PublishKv": "kind==0?Bf16HistoryKv:Bf16Cast",
+        "Softmax": "Bf16Probability",
+    }
+    if filename == "attention_cv_official_decode.cpp":
+        waits["HistoryCubeTask"] = [
+            ("kKvReady", "start==kvbegin?WaitKvFirst:WaitKvNext"),
+            ("kPReady", "WaitHistoryP"), ("kTaskDone", "WaitFinal"),
+        ]
+        waits["HistoryVectorTask"] = [
+            ("kScoreReady", "WaitHistoryScore"), ("kPvReady", "WaitHistoryPv"),
+        ]
+        casts["PipelinePublishKv"] = "Bf16HistoryKv"
+    else:
+        c16 = filename.endswith("cluster16.cpp")
+        p_waits = ([("kClusterP0+member%4", "WaitPReuse"), ("kClusterP0+slot", "WaitPTail")]
+                   if c16 else [("kClusterP0+slot", "WaitPMember")])
+        waits["CubeCluster"] = [
+            ("kClusterKvReady", "start==first?WaitKvFirst:WaitKvNext"),
+            *p_waits, ("kVectorReady", "WaitFinal"),
+        ]
+        waits["VectorCluster"] = [
+            ("kClusterScore0+member%" + ("4" if c16 else "2"), "WaitScore"),
+            ("kClusterRoundDone", "WaitRoundDone"), ("kCubeReady", "WaitFinalAck"),
+        ]
+        casts.update(LoadQueriesBatched="Bf16Cast", PublishHistoryKv="Bf16HistoryKv")
+
+    def wrap(match, phase, drain):
+        # Qualify enum values, keeping runtime choices local to the call.
+        expr = re.sub(r"\b(?:Wait|Bf16)\w+", lambda m: "oscar_internal::" + m[0], phase)
+        return ("{oscar_internal::Scope diagInner(timer," + expr + ",oscar_internal::"
+                + drain + ");" + text[match.start():match.end()] + "}")
+
+    clean = masked(text)
+    wait_pattern = r"\bCrossCoreWaitFlag\(([^;]*)\);"
+    cast_pattern = r"\boscar_bf16::CastRne\([^;]*\);"
+    edits = []
+    for name, sites in waits.items():
+        a, b = function(text, name)
+        matches = list(re.compile(wait_pattern).finditer(clean, a, b))
+        if [re.sub(r"\s+", "", m[1]) for m in matches] != [site[0] for site in sites]:
+            raise ValueError(f"{filename}: wait anchors changed in {name}")
+        for match, (_, phase) in zip(matches, sites):
+            edits.append((match.start(), match.end(), wrap(match, phase, "None")))
+    for name, phase in casts.items():
+        a, b = function(text, name)
+        matches = list(re.compile(cast_pattern).finditer(clean, a, b))
+        if not matches:
+            raise ValueError(f"{filename}: missing cast anchor in {name}")
+        for match in matches:
+            edits.append((match.start(), match.end(), wrap(match, phase, "Vector")))
+    # Reject new sites or signatures, including a new templated WaitFlag.
+    if len(edits) != len(re.findall(r"\b(?:CrossCoreWaitFlag|oscar_bf16::CastRne)\b", clean)):
+        raise ValueError(f"{filename}: unclassified wait or cast")
+    for a, b, replacement in sorted(edits, reverse=True):
+        text = text[:a] + replacement + text[b:]
+    return text
 
 
 def split_c16_scan(text):
@@ -210,6 +281,7 @@ def kernel_clone(path, out):
             text = text.replace("class " + cls + " {", "class " + cls + " {\n public: oscar_internal::Recorder timer;")
     text = '#include "' + str(HERE / "timer.h") + '"\n' + text
     if cv:
+        text=split_cv_calls(text, path.name)
         text=softmax_scopes(text)
         scopes = CV_SCOPES
         if path.name == "attention_cv_official_pipeline_cluster16.cpp":
@@ -241,10 +313,14 @@ def kernel_clone(path, out):
             applied.extend(applied_child)
         text=split_support_phases(text,path.name)
     # Narrow calls are nested, so their time is removed from containing phases.
-    for pattern, phase, drain in ((r"CrossCoreWaitFlag\([^;]*\);","CrossWait","None"),
-            (r"oscar_bf16::CastRne\([^;]*\);","Bf16Cast","Vector"),
-            (r"SoftmaxFlashV2<[^;]*;","SoftmaxCompute","Vector")):
-        text=re.sub(pattern,lambda m:"{oscar_internal::Scope diagInner(timer,oscar_internal::"+phase+",oscar_internal::"+drain+");"+m[0]+"}",text)
+    if cv:
+        text = re.sub(r"SoftmaxFlashV2<[^;]*;", lambda m:
+                      "{oscar_internal::Scope diagInner(timer,oscar_internal::SoftmaxCompute,"
+                      "oscar_internal::Vector);" + m[0] + "}", text)
+    else:
+        text = re.sub(r"oscar_bf16::CastRne\([^;]*\);", lambda m:
+                      "{oscar_internal::Scope diagInner(timer,oscar_internal::Bf16Cast,"
+                      "oscar_internal::Vector);" + m[0] + "}", text)
     # Extend only global entrypoints and their launch arguments. Per-object
     # Init/Run signatures and every arithmetic expression remain unchanged.
     globals_ = list(re.finditer(r'extern "C" __global__ __aicore__ void \w+\s*\(',text))
@@ -376,7 +452,7 @@ def generate(directory):
         elif "decode" in op:source="attention_cv_official_decode.cpp"
         else:raise ValueError(f"operator source mapping missing: {op}")
         op_sources[op]=next(r for r in records if Path(r['source']).name==source)
-    manifest=dict(schema_id="oscar_internal_cycles_v2",sources=records,operators=ops,operator_sources=op_sources,bindings=bindings,
+    manifest=dict(schema_id="oscar_internal_cycles_v3",sources=records,operators=ops,operator_sources=op_sources,bindings=bindings,
                   header=str(directory/'diagnostic_launch.h'),kernels=[r['generated'] for r in records],
                   unavailable=["native library internal phases, including BF16 rotation/final-inverse matmul",
                                "copy_validate_current whole-kernel boundary only"])

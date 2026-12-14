@@ -14,7 +14,7 @@ import re
 import threading
 import time
 
-from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,PHASES,
+from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,
                                        bank_words,decode_bank)
 
 _observer=None
@@ -187,7 +187,8 @@ class Observer:
     def flush(self):
         rows=[];banks=[]
         for (name,mode),bank in self.banks.items():
-            decoded=decode_bank(bank.cpu().tolist(),self.samples,self.epoch)
+            decoded=decode_bank(bank.cpu().tolist(), self.samples, self.epoch,
+                                expected_mixed=name.startswith("attention_cv_"))
             by_node={}
             for actor in decoded['actors']:
                 node=self.nodes.get(actor['node_id'])

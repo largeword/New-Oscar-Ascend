@@ -18,7 +18,18 @@ enum Phase {InitPhase,ProcessOther,TaskMetadata,QueryLoad,HistoryLoad,PreciseLoa
  StateRestore,StateSpill,Normalize,OutputPublish,CrossWait,Bf16Cast,TaskOther,
  ClusterOther,FiniteMask,SoftmaxTiling,SoftmaxCompute,AlphaUpdate,Quantize,Pack,
  MetadataRead,RawStore,TagCommit,MergeLoad,MergeWeights,MergeReduce,PrepareMap,
- PreparePublish,CopyValidate,FinalInverse,Reserved,HeaderRead,FirstPassLoad,kPhases};
+ PreparePublish,CopyValidate,FinalInverse,Reserved,HeaderRead,FirstPassLoad,
+ WaitTaskP,WaitTaskConsumed,WaitTaskFinal,WaitTaskScore,WaitTaskPv,
+ WaitHistoryP,WaitHistoryScore,WaitHistoryPv,Bf16HistoryKv,Bf16Probability,kPhases};
+// v3: CV kernels never execute writer/prepare scopes. Header[20] selects
+// their names on the host. MergeReduce remains live in PipelineConsumePv.
+enum CvPhase {
+ PreciseWindow=PreciseLoad,PreciseCurrent=CrossWait,
+ WaitKvFirst=Quantize,WaitKvNext=Pack,WaitPReuse=MetadataRead,WaitPTail=RawStore,
+ WaitPMember=TagCommit,WaitFinal=MergeLoad,WaitScore=MergeWeights,
+ WaitRoundDone=PrepareMap,WaitFinalAck=PreparePublish,WaitTaskKvHistory=CopyValidate,
+ WaitTaskKvWindow=FinalInverse,WaitTaskKvCurrent=Reserved
+};
 static_assert(kHeader+2*kPhases<=kWords, "diagnostic record exceeds the fixed graph stride");
 enum Drain {None=0,Vector=1,Load=2,Store=4,Fix=8};
 struct Recorder {
@@ -69,7 +80,7 @@ struct Recorder {
   for(int p=0;p<kPhases;++p)sum+=cycles[p];
   if(depth || end<begin || sum>end-begin)flags|=16;
   const int64_t at=base+kState+slot*kWords;
-  const int64_t header[kHeader]={0x4f534349,2,actor,engine,core,lane,
+  const int64_t header[kHeader]={0x4f534349,3,actor,engine,core,lane,
    static_cast<int64_t>(end-begin),static_cast<int64_t>(sum),flags,1,maximum,dropped,
    static_cast<int64_t>(begin),static_cast<int64_t>(end),epoch,node,batch,samples,kPhases,kWords,mixedActor?1:0,0,0,0};
   for(int i=0;i<kHeader;++i)bank.SetValue(at+i,header[i]);
