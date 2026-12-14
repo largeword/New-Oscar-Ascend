@@ -111,13 +111,15 @@ def test_writer_uses_loaded_head_scalar_and_preserves_exact_window(clip, expecte
     assert calls == [(expected, .92)]
 
 
-@pytest.mark.parametrize("n,later,reader", [
-    (8, True, "attention_cv_official_decode_q1_out"),
-    (8, False, "attention_cv_official_decode_out"),
-    (256, False, "attention_cv_official_cluster4_out"),
-    (8192, False, "attention_cv_official_cluster16_out"),
+@pytest.mark.parametrize("n,later,finite,reader", [
+    (8, True, True, "attention_cv_official_decode_q1_out"),
+    (8, False, True, "attention_cv_official_decode_out"),
+    (256, False, False, "attention_cv_official_cluster4_out"),
+    (8192, False, False, "attention_cv_official_cluster16_out"),
+    (256, False, True, "attention_cv_official_finite_cluster4_out"),
+    (8192, False, True, "attention_cv_official_finite_cluster16_out"),
 ])
-def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypatch, n, later, reader):
+def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypatch, n, later, finite, reader):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order as forward
     original = official_math.store_rotated
     seen = []
@@ -137,7 +139,7 @@ def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypat
     monkeypatch.setattr(official_math, "store_rotated", check_writer)
     forward(n, 1, 1, n, 16, later, True, True, True,
             _member_pipeline=True, _c16_l1=True, _bf16_expected=reader,
-            _aligned=True, _official=True)
+            _aligned=True, _official=True, _bundle={"experimental_cluster_finite_fastpath": finite})
     assert seen == [.945]
 
 

@@ -29,8 +29,7 @@ def authorized_model_arguments(argv):
 @pytest.mark.parametrize('prefix', [False, True])
 def test_complete_stable_vllm_launch_is_preserved(name, entry, prefix, capsys):
     options = ['--variant', 'candidate', '--plan']
-    if prefix:
-        options.append('--enable-prefix-caching')
+    options.append('--enable-prefix-caching' if prefix else '--no-enable-prefix-caching')
     assert entry(options) == 0
     actual = json.loads(capsys.readouterr().out)
     expected = FROZEN['cases'][f'{name}_prefix_{str(prefix).lower()}']

@@ -1,5 +1,6 @@
 # Archive #84/#85: startup budgets must not leak into request handling.
 import math
+import logging
 import os
 from pathlib import Path
 
@@ -24,8 +25,8 @@ def available_cpus():
             if path == root:
                 break
             path = path.parent
-    except (OSError, ValueError, StopIteration):
-        pass
+    except (OSError, ValueError, StopIteration) as exc:
+        logging.getLogger(__name__).debug("CPU quota unavailable, using %d CPUs: %s", count, exc)
     return max(1, count)
 
 
@@ -64,6 +65,6 @@ def available_memory():
                     values.append(max(0, int(maximum) - int(used.read_text())))
             if path == root: break
             path = path.parent
-    except (OSError, ValueError, StopIteration):
-        pass
+    except (OSError, ValueError, StopIteration) as exc:
+        logging.getLogger(__name__).debug("Cgroup memory limit unavailable: %s", exc)
     return min(values) if values else None

@@ -78,10 +78,10 @@ def test_source_packaging_identity_and_local_headers_are_complete():
     from csrc.experiments.request_windows_store import generate as store_generate
     store_generate.generate(check=True)
     actual=package.package(check=True)
-    # The earlier six-reader report remains historical evidence. Compare the
-    # current source inventory with the new independent integration receipt.
-    recorded=json.loads((ROOT/"reports/request_window_member_pipeline_packaging_20261011.json").read_text())
-    assert actual==recorded
+    # Freeze the complete inventory from an independent 9e89d32 checkout.
+    # The original machine-local packaging report is absent on clean clones.
+    inventory=json.dumps(actual,sort_keys=True,separators=(",",":")).encode()
+    assert hashlib.sha256(inventory).hexdigest()=="f22fa8c59f9d37da8c8b8f8b91d6dfcaf39976376a1316468bb22f05730c4ea1"
     assert len(actual["mapping"])==8
     assert actual["reader_kernel_count"]==7 and actual["store_kernel_count"]==2
     assert len(actual["shared_helpers"]) == 2

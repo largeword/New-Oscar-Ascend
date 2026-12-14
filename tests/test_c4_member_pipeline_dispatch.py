@@ -83,16 +83,11 @@ def test_pipeline_requires_its_existing_striped_decode_base():
 def test_missing_new_capability_fails_before_any_device_work(monkeypatch, request_windows):
     from oscar_ascend.ops import loader
     config = json.loads((Path(__file__).resolve().parents[1] / "configs/target.json").read_text())
-    config["experimental_c4_member_pipeline"] = True
-    config = variant_config(config, "candidate")
-    config["experimental_request_windows"] = request_windows
-    config["experimental_bf16_attention"] = False  # Qualified legacy reader contract.
-    config["experimental_aligned_math"] = False
-    if request_windows:
-        config["experimental_mdl_decode"] = False  # Isolate the qualified request-window C4 reader.
-        config["experimental_hybrid_l1_decode"] = False
-        config["experimental_c16_member_pipeline"] = False
-        config["experimental_c16_l1_reuse"] = False
+    # Isolate the physical-page and request-window C4 readers.
+    config.update({f"experimental_{flag}": value for flag, value in FLAGS.items()})
+    config.update(experimental_history_reuse=True, experimental_c4_member_pipeline=True,
+                  experimental_request_windows=request_windows)
+    config = variant_config(config, None)
     provider = AscendRuntimeProvider(config)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", ",".join(map(str, config["devices"])))
     monkeypatch.setattr(loader, "require_production_ops", lambda: None)

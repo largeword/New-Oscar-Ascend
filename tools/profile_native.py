@@ -1,5 +1,6 @@
 """Import torch_npu exports from vLLM --profiler-config without OSCAR manifests."""
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -35,8 +36,8 @@ def capture_rank(source):
             value = info.get('rank_id')
             if type(value) is int and value >= 0:
                 ranks.add(value)
-        except (ValueError, OSError, AttributeError):
-            pass
+        except (ValueError, OSError, AttributeError) as exc:
+            logging.getLogger(__name__).warning('Cannot read rank metadata from %s: %s', path, exc)
     return next(iter(ranks)) if len(ranks) == 1 else None
 
 

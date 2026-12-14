@@ -65,7 +65,7 @@ def resume(captures, *, rank=None, timeout=1800):
                             os.killpg(child.pid, signal.SIGKILL)
                             child.wait()
                         except ProcessLookupError:
-                            pass
+                            child.poll()  # Reap the already-exited group leader.
                         raise
                 if code or not exports_ready(source):
                     failures.append(str(source))
@@ -99,7 +99,7 @@ def export_capture(source, log, timeout=1800):
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
                 except ProcessLookupError:
-                    pass
+                    child.poll()
                 raise
         if code or not exports_ready(source):
             raise RuntimeError(f'incomplete export rc={code}; raw data retained; see {log}')

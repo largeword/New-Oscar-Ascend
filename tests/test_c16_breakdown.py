@@ -24,6 +24,8 @@ def config_file(tmp_path):
     model.mkdir(exist_ok=True)
     (model / "config.json").write_text(json.dumps({"architectures": ["Qwen3_5ForConditionalGeneration"]}))
     config["model"] = str(model)
+    # This legacy diagnostic explicitly requires an APC-off workload.
+    config["enable_prefix_caching"] = False
     path = tmp_path / "target.json"
     path.write_text(json.dumps(config))
     return path

@@ -171,7 +171,21 @@ def test_writer_probe_geometry_status_and_fixed_address_replay_on_host():
     assert report['graph_same_addresses'] is True
 
 
-def test_lifecycle_state_allocates_new_rotations_and_codec_without_real_device(monkeypatch):
+def _aligned_config(official):
+    from tools.serving_variants import variant_config
+    cfg = json.loads((probe.ROOT/'configs/target.json').read_text())
+    if official:
+        return variant_config(cfg, "candidate")
+    cfg.update(experimental_history_reuse=True, experimental_fast_unpack=True,
+               experimental_mixed_cv=True, experimental_striped_cache=True,
+               experimental_decode_bundle=True, experimental_c4_member_pipeline=True,
+               experimental_c16_l1_reuse=True, experimental_bf16_attention=True,
+               experimental_aligned_math=True, oscar_dequant_policy="native_phase")
+    return variant_config(cfg, None)
+
+
+@pytest.mark.parametrize("official", [False, True])
+def test_lifecycle_state_allocates_new_rotations_and_codec_without_real_device(monkeypatch,official):
     import sys
     from types import ModuleType
     module=ModuleType('oscar_ascend.integration.impl')
@@ -184,34 +198,37 @@ def test_lifecycle_state_allocates_new_rotations_and_codec_without_real_device(m
             query_rot_bf16=torch.empty(geometry.tokens,geometry.query_heads,geometry.head_dim,dtype=torch.bfloat16),
             key_rot_bf16=torch.empty(geometry.tokens,geometry.kv_heads,geometry.head_dim,dtype=torch.bfloat16))
     monkeypatch.setattr(runtime,'GraphWorkspace',workspace)
-    from tools.aligned_fixture import make_fixture
     from tools.probe_history_reuse import Shape
-    from tools.serving_variants import variant_config
-    config=variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()),'candidate')
-    fixture=make_fixture(torch,Shape('aligned_lifecycle_state',(1,),(65,),256,1,1,False,recent_tokens=1))
+    config=_aligned_config(official)
+    shape=Shape('aligned_lifecycle_state',(1,),(65,),256,1,1,False,recent_tokens=1)
+    fixture=shared.make_fixture(torch,shape,config,rotation_mode="nontrivial")
     impl,state=shared._runtime(torch,fixture,fixture['cpu'],torch.device('cpu'),1,config,False)
-    assert state.cache_format=='striped_fp32_v2'
+    assert state.cache_format==fixture["cache_format"]==("striped_rotated_fp32_v3" if official else "striped_fp32_v2")
     assert state.rotation_k_bf16.dtype==state.rotation_v_bf16.dtype==torch.bfloat16
     assert state.workspace.query_rot_bf16 is not None and state.workspace.key_rot_bf16 is not None
     assert state.raw.numel()==fixture['blocks']*fixture['stride']
     assert impl.provider.config['experimental_aligned_math'] is True
 
 
-def test_aligned_prefix_layout_and_reader_use_new_metadata_width():
+@pytest.mark.parametrize("official", [False, True])
+def test_aligned_prefix_layout_and_reader_use_new_metadata_width(official):
     from tools import probe_prefix_cache as prefix
-    from tools.serving_variants import variant_config
-    cfg=variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()),'candidate')
+    from tools import probe_official_attention as official_probe
+    cfg=_aligned_config(official)
     cfg['enable_prefix_caching']=True
     layout=prefix.fixture_layout(aligned=True)
     assert layout.page.slot_layout.metadata_bytes==4 and layout.page.slot_layout.slot_bytes==144
     assert layout.page.block_size==2304
-    assert prefix.selected_reader(cfg)==probe.OPERATORS['q4']
-    state=prefix.allocate(torch,torch.device('cpu'),1,bf16=True,aligned=True)
+    assert prefix.selected_reader(cfg)==(official_probe if official else probe).OPERATORS['q4']
+    params = dict(bf16=True,aligned=True,official=official,dequant_mode=0 if official else 1)
+    state=prefix.allocate(torch,torch.device('cpu'),1,config=cfg,**params)
+    assert state["writer"] == ("store_aligned_int2_runs_out" if official else "store_aligned_int2_out")
+    assert state["writer_flags"] == (3 if official else 0)
     assert state['store_status'].shape==(8,1)
     generator=torch.Generator().manual_seed(99)
     logical=tuple(tuple(torch.randn(320,1,256,generator=generator).bfloat16() for _ in range(2)) for _ in range(2))
     inputs=prefix.make_inputs(torch,logical,((3,),(2,)),18)
-    output,lse=prefix.oracle(torch,logical,inputs,bf16=True,aligned=True)
+    output,lse=prefix.oracle(torch,logical,inputs,**params)
     assert torch.isfinite(output).all() and torch.isfinite(lse).all()
 
 
@@ -250,7 +267,7 @@ def test_aligned_default_probe_only_uses_new_gate_and_no_legacy_writer_or_timing
     monkeypatch.setattr(observe,'managed_server',lambda *a,**k:pytest.fail('probe-only cannot serve'))
     log=tmp_path/'run'
     assert observe.run(probe.ROOT/'configs/target.json',log,'candidate',probe_only=True)==0
-    assert '_aligned_attention_gate' in seen
+    assert '_official_attention_gate' in seen and '_aligned_attention_gate' not in seen
     assert '_bf16_attention_gate' not in seen and '_striped_cache_gate' not in seen
     assert not (log/'passive-control.json').exists()
     report=json.loads((log/'status.json').read_text())

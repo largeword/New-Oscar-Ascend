@@ -64,12 +64,11 @@ class TargetContracts(unittest.TestCase):
             expected[start:start + 2] = []
         if "--dtype" not in expected:
             expected += ["--dtype", "bfloat16"]
-        # The earlier stable launch policy explicitly disables APC and fixes
-        # 16384 tokens; these precede the new model-only authorization.
-        expected = ["--no-enable-prefix-caching" if arg == "--enable-prefix-caching" else arg
+        # The v0.30 release uses APC with the explicit 16384-token budget.
+        expected = ["--enable-prefix-caching" if arg == "--no-enable-prefix-caching" else arg
                     for arg in expected]
-        if "--no-enable-prefix-caching" not in expected:
-            expected += ["--no-enable-prefix-caching"]
+        if "--enable-prefix-caching" not in expected:
+            expected += ["--enable-prefix-caching"]
         if "--max-num-batched-tokens" not in expected:
             expected += ["--max-num-batched-tokens", "16384"]
         expected[expected.index("--hf-overrides") + 1] = "{}"  # native checkpoint RoPE

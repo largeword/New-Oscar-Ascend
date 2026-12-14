@@ -25,7 +25,7 @@ def test_shared_candidate_actual_forward_selects_versioned_reader_and_bf16_rotat
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order
     test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(
         n,1,1,n,16,later,True,True,True,_member_pipeline=True,_c16_l1=True,
-        _bf16_expected=name,_aligned=True)
+        _bf16_expected=name,_aligned=True,_bundle={"oscar_dequant_policy":"native_phase"})
 
 
 def test_144_byte_pages_and_exact_windows_fit_native_pool_without_gdn_changes():

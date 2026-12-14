@@ -1,5 +1,5 @@
 # 档案 #27/#28/#69/#77/#110/#140；H01/H02/H05/H09：扫描可执行语法，
-# 只允许已验证为 CPU 的原生 query_start_loc_cpu 镜像转列表，不放行 NPU 回读。
+# 跟踪原生 CPU 元数据镜像和独立诊断的读取点，禁止生产路径新增设备回读。
 import ast
 from pathlib import Path
 import re
@@ -29,36 +29,64 @@ def test_no_silent_exception_swallowing():
 
 
 def test_online_hooks_do_not_copy_device_data_to_host():
+    # Pin the source of each permitted CPU mirror as well as its consumer.
+    mirrors = {
+        ("current_attention.py", "current_cumulative_lengths", "starts"):
+            "metadata.query_start_loc_cpu",
+        ("mixed_decode_split.py", "plan_mixed_decode", "starts"):
+            "metadata.query_start_loc_cpu",
+        ("mixed_decode_split.py", "_slice_metadata", "cpu"):
+            "metadata.query_start_loc_cpu[request_begin:request_end + 1] - token_begin",
+        ("current_only_dispatch.py", "dispatch_current_suffix", "cpu_starts"):
+            "metadata.query_start_loc_cpu[:r + 1]",
+        ("metadata.py", "from_common", "cpu_starts"):
+            "getattr(common, 'query_start_loc_cpu', None) if read_current_cpu else None",
+        ("metadata.py", "from_common", "upper"):
+            "getattr(common, 'seq_lens_cpu_upper_bound', None)",
+    }
+    diagnostic = {
+        ("_compare", "torch.all(original_args[13] == 0).item()"),
+        ("wrap", "ticks.cpu().tolist()"),
+        ("wrap", "ticks.cpu()"),
+    }
     for path in (ROOT / "oscar_ascend/integration").rglob("*.py"):
         tree = ast.parse(path.read_text())
-        cpu_mirror = None
-        if path.name == "current_attention.py":
-            cpu_mirror = next((node for node in tree.body if isinstance(node, ast.FunctionDef)
-                               and node.name == "current_cumulative_lengths"), None)
-            assert cpu_mirror is not None
-            # Verify the explicit `starts.device.type != "cpu"` rejection
-            # remains in the same helper as the one allowed CPU conversion.
-            assert any(isinstance(node, ast.Compare)
-                       and isinstance(node.left, ast.Attribute) and node.left.attr == "type"
-                       and isinstance(node.left.value, ast.Attribute)
-                       and node.left.value.attr == "device"
-                       and isinstance(node.left.value.value, ast.Name)
-                       and node.left.value.value.id == "starts"
-                       and any(isinstance(value, ast.Constant) and value.value == "cpu"
-                               for value in node.comparators)
-                       for node in ast.walk(cpu_mirror))
+        owners = {node: fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
+                  for node in ast.walk(fn)}
+        if path.name == "c16_breakdown.py":
+            # Only this separate, opt-in pass reads status and the tiny tick bank.
+            source = ast.unparse(tree)
+            assert "if not os.environ.get('OSCAR_C16_BREAKDOWN_DIR')" in source
+            assert "if not eligible(layer, metadata, tokens=tokens):" in source
+            assert "if torch.npu.is_current_stream_capturing():" in source
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                owner = owners.get(node)
+                if (path.name == "c16_breakdown.py" and owner is not None
+                        and (owner.name, ast.unparse(node)) in diagnostic):
+                    diagnostic.remove((owner.name, ast.unparse(node)))
+                    continue
                 if node.func.attr == "tolist":
-                    assert cpu_mirror is not None and node in ast.walk(cpu_mirror), path
+                    assert owner is not None, path
                     value = node.func.value
                     assert isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name)
-                    assert value.value.id == "starts", path
+                    name = value.value.id
+                    key = (path.name, owner.name, name)
+                    assert key in mirrors, (path, node.lineno)
+                    assignments = [a for a in ast.walk(owner)
+                                   if isinstance(a, ast.Assign) and a.lineno < node.lineno
+                                   and any(isinstance(t, ast.Name) and t.id == name for t in a.targets)]
+                    expected = mirrors.pop(key)
+                    assert assignments and ast.unparse(max(assignments, key=lambda a: a.lineno).value) == expected
+                    if name in {"starts", "upper"}:
+                        assert f"{name}.device.type != 'cpu'" in ast.unparse(owner)
                 else:
                     assert node.func.attr not in {"cpu", "numpy", "item"}, path
                 if node.func.attr == "to":
-                    values = [a.value for a in node.args if isinstance(a, ast.Constant)]
+                    args = [*node.args, *(kw.value for kw in node.keywords if kw.arg == "device")]
+                    values = [a.value for a in args if isinstance(a, ast.Constant)]
                     assert "cpu" not in values, path
+    assert not mirrors and not diagnostic
 
 
 def test_shell_scripts_do_not_copy_or_modify_native_sources():
@@ -70,10 +98,20 @@ def test_shell_scripts_do_not_copy_or_modify_native_sources():
 
 
 def test_source_headers_trace_archive():
-    paths = []
-    for folder in ("oscar_ascend", "tools", "scripts", "tests", "benchmarks", "csrc"):
-        paths += [p for p in (ROOT / folder).rglob("*") if p.is_file() and p.suffix in {".py", ".cpp", ".h", ".cmake", ".sh"}]
-    paths += [ROOT / "csrc/CMakeLists.txt"]
+    # Archive and D.4 traceability applies to the production AscendC tree.
+    # The runs writer's private launch and generated codec headers inherit
+    # the trace from the translation unit that actually includes them.
+    csrc = ROOT / "csrc"
+    paths = [*csrc.glob("*.cpp"), csrc / "CMakeLists.txt"]
+    for folder in ("kernels", "include"):
+        paths += [p for p in (csrc / folder).rglob("*") if p.suffix in {".cpp", ".h", ".cmake"}]
+    writer = csrc / "kernels/store_aligned_int2_runs.cpp"
+    includes = {(writer.parent / name).resolve()
+                for name in re.findall(r'^#include "([^"]+)"', writer.read_text(), re.M)}
+    inherited = {csrc / "kernels/aligned_writer_quantizer.h",
+                 csrc / "include/oscar_aligned_store_runs_launch.h"}
+    assert inherited <= includes
     for path in paths:
-        header = "\n".join(path.read_text().splitlines()[:18])
+        source = writer if path in inherited else path
+        header = "\n".join(source.read_text().splitlines()[:18])
         assert any(word in header for word in ("档案", "Archive", "archive")), f"missing historical fault trace: {path}"

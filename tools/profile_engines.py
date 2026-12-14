@@ -83,7 +83,7 @@ def _task_rows(path, missing, *, aicpu_only=False):
                         if timestamp.is_finite() and timestamp >= 0 and isfinite(float(timestamp) * start_factor):
                             start_ns = round(timestamp * round(start_factor * 1e6))
                     except InvalidOperation:
-                        pass
+                        missing.append(f'invalid_task_start:{path}:{index}')
                 if summary and start_ns is None:
                     missing.append(f'op_summary_without_task_start:{path}:{index}')
                     continue

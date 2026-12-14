@@ -4,7 +4,7 @@ Uses direct ACL for the same CANN library/source as official CPU-debug.
 The performance denominator defaults to the current striped C4 route.
 Task cycles are model ticks, never NPU milliseconds or whole-run throughput.
 """
-import argparse,ctypes,hashlib,json,math,os,struct,threading,time
+import argparse,ctypes,errno,hashlib,json,math,os,struct,threading,time
 from pathlib import Path
 from ctypes import c_void_p,c_size_t,c_int,c_int64,c_uint32,c_float,byref
 p=argparse.ArgumentParser();p.add_argument('--root',type=Path,required=True)
@@ -34,7 +34,10 @@ def quiet_own_dumps():
                     target=os.readlink(f'/proc/self/fd/{fd}')
                     if target.startswith(str(log_root)+'/') and target.endswith('.dump'):
                         os.dup2(sink,fd);redirected.add(target)
-                except OSError:pass
+                except OSError as exc:
+                    # A writer can close its fd between enumeration and dup2.
+                    if exc.errno not in (errno.ENOENT, errno.EBADF):
+                        raise
             time.sleep(.001)
     finally:os.close(sink)
 thread=threading.Thread(target=quiet_own_dumps,daemon=True);thread.start()

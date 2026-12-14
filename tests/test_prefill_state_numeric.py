@@ -1,7 +1,9 @@
 """Archive #163/#174: actual recurrent equations expose finite stale state.
 
-This independent native-reference witness protects both the incoming state and
-the outgoing checkpoint. It is not a model-quality or device-performance test.
+The sparse checkout supplies the original fold, state publication and operator
+source checks. Only the pure Torch golden comes from the full Ascend v0.30
+test tree. This mixed-source witness exercises CPU arithmetic and checkpoint
+continuity independently of the device-specific test suite.
 """
 import importlib.util
 from pathlib import Path
@@ -14,6 +16,10 @@ def _repro():
     spec = importlib.util.spec_from_file_location("gdn_prefill_numeric_repro", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # The sparse native tree contains the original GDN and conv sources but
+    # omits its tests. Read only the pure Torch golden from the full release.
+    module.GOLDEN = ("references/vllm-ascend-v0.30.0/tests/e2e/nightly/single_node/"
+                     "ops/singlecard_ops/test_recurrent_gated_delta_rule_310.py")
     return module.reproduce
 
 

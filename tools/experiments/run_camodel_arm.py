@@ -64,7 +64,8 @@ def signal_group(pgid: int, signum: int, actions: list) -> None:
         os.killpg(pgid, signum)
         actions.append(signal.Signals(signum).name)
     except ProcessLookupError:
-        pass
+        # No process group remains to signal. Record only delivered signals.
+        return
 
 
 def cleanup(child: subprocess.Popen, actions: list) -> bool:
