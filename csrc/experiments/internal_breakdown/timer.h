@@ -1,4 +1,4 @@
-// Archive #145/#157/#164/#172/#176; complete D.4 original timing reviewed.
+// Archive #145/#157/#164/#172/#176/#180; complete D.4 original timing reviewed.
 // D.4: bounded CV/prepare/store/merge diagnosis; never full history restore;
 // independent counter bank only, original math/ownership preserved; added
 // completion drains perturb overlap and are NOT production speed evidence.
@@ -12,13 +12,14 @@ namespace oscar_internal {
 namespace {
 using namespace AscendC;
 using oscar_ascend_device::Fence;
-constexpr int kPhases=40,kWords=128,kHeader=24,kState=8,kActors=96,kDepth=32;
+constexpr int kWords=128,kHeader=24,kState=8,kActors=96,kDepth=32;
 enum Phase {InitPhase,ProcessOther,TaskMetadata,QueryLoad,HistoryLoad,PreciseLoad,
  UnpackK,UnpackV,PublishKv,B1Load,Qk,Pv,SoftmaxLoad,SoftmaxMath,SoftmaxPublish,
  StateRestore,StateSpill,Normalize,OutputPublish,CrossWait,Bf16Cast,TaskOther,
  ClusterOther,FiniteMask,SoftmaxTiling,SoftmaxCompute,AlphaUpdate,Quantize,Pack,
  MetadataRead,RawStore,TagCommit,MergeLoad,MergeWeights,MergeReduce,PrepareMap,
- PreparePublish,CopyValidate,FinalInverse,Reserved};
+ PreparePublish,CopyValidate,FinalInverse,Reserved,HeaderRead,FirstPassLoad,kPhases};
+static_assert(kHeader+2*kPhases<=kWords, "diagnostic record exceeds the fixed graph stride");
 enum Drain {None=0,Vector=1,Load=2,Store=4,Fix=8};
 struct Recorder {
  GlobalTensor<int64_t> bank,control;
@@ -68,7 +69,7 @@ struct Recorder {
   for(int p=0;p<kPhases;++p)sum+=cycles[p];
   if(depth || end<begin || sum>end-begin)flags|=16;
   const int64_t at=base+kState+slot*kWords;
-  const int64_t header[kHeader]={0x4f534349,1,actor,engine,core,lane,
+  const int64_t header[kHeader]={0x4f534349,2,actor,engine,core,lane,
    static_cast<int64_t>(end-begin),static_cast<int64_t>(sum),flags,1,maximum,dropped,
    static_cast<int64_t>(begin),static_cast<int64_t>(end),epoch,node,batch,samples,kPhases,kWords,mixedActor?1:0,0,0,0};
   for(int i=0;i<kHeader;++i)bank.SetValue(at+i,header[i]);

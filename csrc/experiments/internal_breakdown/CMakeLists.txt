@@ -1,4 +1,4 @@
-# Archive G7/G8/#145/#164: isolated diagnostics, no production replacement.
+# Archive G7/G8/#145/#164/#180: isolated diagnostics, no production replacement.
 cmake_minimum_required(VERSION 3.18)
 project(oscar_internal_breakdown LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -24,19 +24,31 @@ if(OSCAR_INTERNAL_CPU)
       set(kernel_dir "${OSCAR_DIAG_GENERATED_DIR}")
     endif()
     add_executable(internal_support_${mode} support_cpu.cpp
-      "${kernel_dir}/store_aligned_int2.cpp" "${kernel_dir}/merge_lse_bf16.cpp" "${kernel_dir}/attention_official_tasks.cpp")
+      "${kernel_dir}/store_aligned_int2.cpp" "${kernel_dir}/store_aligned_int2_runs.cpp"
+      "${kernel_dir}/merge_lse_bf16.cpp" "${kernel_dir}/attention_official_tasks.cpp")
     target_link_libraries(internal_support_${mode} PRIVATE tikicpulib::Ascend910B4)
     target_compile_options(internal_support_${mode} PRIVATE -O0 -g)
   endforeach()
   target_compile_definitions(internal_support_diagnostic PRIVATE OSCAR_INTERNAL_DIAGNOSTIC_CPU
     oscar_store_aligned_int2_kernel=oscar_store_aligned_int2_kernel_diagnostic
+    oscar_store_aligned_int2_runs_kernel=oscar_store_aligned_int2_runs_kernel_diagnostic
     oscar_copy_validate_bf16_query_kernel=oscar_copy_validate_bf16_query_kernel_diagnostic
     oscar_prepare_official_attention_tasks_kernel=oscar_prepare_official_attention_tasks_kernel_diagnostic
     oscar_merge_lse_bf16_kernel=oscar_merge_lse_bf16_kernel_diagnostic)
   file(READ "${OSCAR_ROOT}/csrc/experiments/official_math_20261021/cluster_probe.cpp" cv_probe)
   string(REPLACE "int64_t,float,int32_t\nextern" "int64_t,float,int32_t,int32_t,int32_t,uint8_t*,uint8_t*,int64_t\nextern" cv_probe "${cv_probe}")
   string(REPLACE "    const float scale=" "    Gm diagnosticBank(96*(8+8*128)*8),selector(64);\n    std::memset(diagnosticBank.ptr,0,diagnosticBank.size);std::memset(selector.ptr,0,64);\n    reinterpret_cast<int64_t*>(selector.ptr)[0]=1;reinterpret_cast<int64_t*>(selector.ptr)[1]=1;reinterpret_cast<int64_t*>(selector.ptr)[2]=8;\n    const float scale=" cv_probe "${cv_probe}")
-  string(REPLACE "splits,scale,dequantMode)" "splits,scale,dequantMode,15,1,diagnosticBank.ptr,selector.ptr,1)" cv_probe "${cv_probe}")
+  string(REPLACE "#include <cstdint>" "#include <cstdint>\n#include <cstdlib>" cv_probe "${cv_probe}")
+  string(REPLACE "splits,scale,dequantMode)" "splits,scale,dequantMode,diagnosticMask,1,diagnosticBank.ptr,selector.ptr,1)" cv_probe "${cv_probe}")
+  string(REPLACE "#define CV_CALL" [=[
+    const char* maskText=std::getenv("OSCAR_CPU_MASK");
+    const int32_t diagnosticMask=maskText?std::stoi(maskText):15;
+    if(diagnosticMask!=15 && !(diagnosticMask==31 && mode=="c16"))
+      throw std::runtime_error("invalid diagnostic C16 comparison mask");
+#define CV_CALL]=] cv_probe "${cv_probe}")
+  string(REPLACE "#undef CV_CALL" [=[#undef CV_CALL
+    diagnosticBank.Guard();selector.Guard();
+    Write(output+"/diagnostic.bin",diagnosticBank.ptr,diagnosticBank.size);]=] cv_probe "${cv_probe}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cv_diagnostic.cpp" "${cv_probe}")
   add_executable(internal_cv_diagnostic "${CMAKE_CURRENT_BINARY_DIR}/cv_diagnostic.cpp"
     "${OSCAR_DIAG_GENERATED_DIR}/attention_cv_official_resident_cluster4.cpp"

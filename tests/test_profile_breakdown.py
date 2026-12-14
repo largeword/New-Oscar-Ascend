@@ -31,6 +31,34 @@ def test_bad_counters_and_unknown_schema_are_not_valid(tmp_path):
     assert not evidence(tmp_path,dict(session_id='a',capture_id='b'))['nodes']
 
 
+def test_c16_scan_counts_and_ticks_are_paired_per_actor_sample(tmp_path):
+    path, data = fixture(tmp_path)
+    node = data['nodes'][0]
+    node['op'] = 'attention_cv_official_pipeline_cluster16_out'
+
+    def scan():
+        path.write_text(json.dumps(data))
+        result = evidence(tmp_path, dict(session_id='a', capture_id='b'))
+        return next(s for s in lines(result, actor='AIC') if 'C16_SCAN AIC' in s)
+
+    assert 'unavailable' in scan()
+    data['schema_id'] = 'oscar_internal_cycles_v2'
+    assert 'unavailable' in scan()
+    node['actors'] = [
+        dict(sample=i, core=0, engine=0, total_ticks=10, other_ticks=10-h-f,
+             phase_ticks=dict(header_read=h, first_pass_load=f),
+             phase_counts=dict(header_read=255, first_pass_load=54))
+        for i, (h, f) in enumerate([(0, 8), (8, 0), (1, 1)])
+    ]
+    assert json.loads(scan().split('AIC ', 1)[1]) == {
+        'header_read': {'median_calls': 255, 'median_ticks': 1},
+        'first_pass_load': {'median_calls': 54, 'median_ticks': 1},
+        'median_combined_ticks': 8,
+    }
+    node['actors'][0]['phase_counts']['header_read'] = -1
+    assert 'unavailable' in scan()
+
+
 def test_real_backend_flush_schema_is_consumed_without_device(tmp_path):
     """Exercise the production decoder/flush->report ABI with a synthetic bank."""
     from types import SimpleNamespace as NS
@@ -38,7 +66,7 @@ def test_real_backend_flush_schema_is_consumed_without_device(tmp_path):
     from oscar_ascend.internal_breakdown_schema import bank_words, STATE_WORDS, HEADER_WORDS, PHASES, RECORD_WORDS
     raw=[0]*bank_words(1);raw[0:2]=[1,1]
     start=STATE_WORDS
-    raw[start:start+10]=[0x4f534349,1,0,0,0,-1,10,8,0,1]
+    raw[start:start+10]=[0x4f534349,2,0,0,0,-1,10,8,0,1]
     raw[start+12:start+21]=[20,30,1,3,2,1,len(PHASES),RECORD_WORDS,1]
     raw[start+HEADER_WORDS]=8;raw[start+HEADER_WORDS+1]=1
     observer=Observer.__new__(Observer)

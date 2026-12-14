@@ -2,6 +2,10 @@
 import json
 import re
 from pathlib import Path
+from statistics import median
+from oscar_ascend.internal_breakdown_schema import PREVIOUS_SCHEMA_ID, SCHEMA_ID
+
+SCAN_PHASES = ('header_read', 'first_pass_load')
 
 
 def evidence(root, run, rank=None):
@@ -24,7 +28,7 @@ def evidence(root, run, rank=None):
             result['missing'].append('unlinked sidecar identity: '+str(path));continue
         if rank is not None and data.get('rank')!=rank:
             continue
-        if data.get('schema_id')!='oscar_internal_cycles_v1':
+        if data.get('schema_id') not in (PREVIOUS_SCHEMA_ID, SCHEMA_ID):
             result['missing'].append('unsupported internal schema: '+str(path));continue
         result['sessions'].append({k:data.get(k) for k in ('session_id','capture_id','rank','pid','status','source_sha256','clock_hz')})
         if data.get('status')!='complete':
@@ -54,9 +58,30 @@ def evidence(root, run, rank=None):
             if not node.get('site_id') or not re.fullmatch('[0-9a-f]{64}',str(node.get('source_sha256',''))):
                 valid=False;issues.append('source/call identity missing')
             result['nodes'].append(dict(node,rank=data.get('rank'),pid=data.get('pid'),
+                schema_id=data['schema_id'],
                 session_id=session_id,capture_id=capture_id,counters_valid=valid,issues=issues,
                 actors=actors,clock_hz=data.get('clock_hz'),clock_source=data.get('clock_source'),sidecar=str(path)))
     return result
+
+
+def _scan_samples(node, rows):
+    # Report the sum of the two intervals *within* each actor sample before
+    # taking a median. Different cores can have different worst-case samples.
+    if node.get('schema_id') != SCHEMA_ID:
+        return 'unavailable (legacy counters)'
+    for row in rows:
+        counts = row.get('phase_counts')
+        if not isinstance(counts, dict) or any(
+                key not in row['phase_ticks'] or type(counts.get(key)) is not int
+                or counts[key] < 0 for key in SCAN_PHASES):
+            return 'unavailable (missing or invalid scan counters)'
+    values = {key: {
+        'median_calls': median(row['phase_counts'][key] for row in rows),
+        'median_ticks': median(row['phase_ticks'][key] for row in rows),
+    } for key in SCAN_PHASES}
+    values['median_combined_ticks'] = median(
+        sum(row['phase_ticks'][key] for key in SCAN_PHASES) for row in rows)
+    return json.dumps(values, separators=(',', ':'))
 
 
 def lines(result, top=10, kernel=None, call=None, actor=None):
@@ -95,6 +120,8 @@ def lines(result, top=10, kernel=None, call=None, actor=None):
             output.append('    ACTOR '+engine+' '+json.dumps({'records':len(rows),
                 'max_actor_ticks':max(r['total_ticks'] for r in rows),
                 'phase_work_share':{k:round(v/total,5) if total else None for k,v in phases.items()}},separators=(',',':')))
+            if node.get('op') == 'attention_cv_official_pipeline_cluster16_out':
+                output.append('    C16_SCAN '+engine+' '+_scan_samples(node, rows))
             output.append('    PHASE_PER_ACTOR '+json.dumps(units,separators=(',',':')))
     output.append('  Full per-core samples/source identities retained in JSON; closed native operators expose placement/PMU only.')
     return output

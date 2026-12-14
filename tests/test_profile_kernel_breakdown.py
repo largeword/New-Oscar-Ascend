@@ -36,7 +36,7 @@ def test_invalid_bounds_fail_before_install(option,value):
 @pytest.mark.parametrize('ack',[True,False])
 def test_idle_stop_rpc_before_cleanup_and_missing_ack_fails(tmp_path,monkeypatch,ack):
     from tools import service_probe,npu_resources
-    args=NS(mode='detailed',native=False,samples=8,max_mib=64,rpc_timeout=20,
+    args=NS(mode='detailed',native=False,samples=8,max_mib=64,rpc_timeout=20,build_jobs='7',
             run_id='test',workload_timeout=60,drain_timeout=10)
     run={'run_id':'test','session_id':'session','capture_id':'capture'}
     config={'soc_version':'ascend910b4','tensor_parallel_size':2}
@@ -64,7 +64,9 @@ def test_idle_stop_rpc_before_cleanup_and_missing_ack_fails(tmp_path,monkeypatch
     monkeypatch.setattr(service_probe,'_http',http)
     monkeypatch.setattr(npu_resources,'read_npu_resources',lambda *a,**k:{})
     monkeypatch.setattr(npu_resources,'wait_for_release',lambda *a,**k:{'status':'passed'})
-    monkeypatch.setattr(launch.subprocess,'run',lambda *a,**k:None)
+    def verify_jobs(command, **kwargs):
+        assert command[-2:] == ['--jobs','7']
+    monkeypatch.setattr(launch.subprocess,'run',verify_jobs)
     monkeypatch.setattr(launch.time,'sleep',lambda *a:None)
     monkeypatch.setitem(sys.modules,'vllm',NS(envs=NS(environment_variables={})))
     rc=launch.supervise(tmp_path,args,run,config,tmp_path/'config.json',{},tmp_path/'service')

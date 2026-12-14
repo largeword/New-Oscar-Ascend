@@ -77,7 +77,8 @@ def supervise(root, args, run, config, path, environment, log_dir):
     try:
         if detailed:
             subprocess.run([sys.executable,'-m','tools.build_internal_breakdown','--output',str(internal/'build.json'),
-                '--log-dir',str(internal/'build-logs'),'--soc',config['soc_version']],check=True)
+                '--log-dir',str(internal/'build-logs'),'--soc',config['soc_version'],
+                '--jobs',str(args.build_jobs)],check=True)
             os.environ.update(OSCAR_INTERNAL_BREAKDOWN_DIR=str(internal),
                 OSCAR_INTERNAL_BREAKDOWN_MANIFEST=str(internal/'build.json'),
                 OSCAR_INTERNAL_BREAKDOWN_RUN_ID=run['run_id'],
@@ -163,6 +164,7 @@ def main(argv=None):
     parser.add_argument('--mode',choices=('normal','detailed'),default='normal')
     parser.add_argument('--run-id',default='diagnostic')
     parser.add_argument('--config',type=Path,default=ROOT/'configs/target.json')
+    parser.add_argument('--build-jobs',default='auto')
     parser.add_argument('--native',action='store_true')
     parser.add_argument('--finish',nargs='?',const='',metavar='DIRECTORY')
     parser.add_argument('--log-dir',type=Path)
@@ -173,6 +175,8 @@ def main(argv=None):
     parser.add_argument('--rpc-timeout',type=float,default=1800)
     parser.add_argument('--plan',action='store_true')
     args,rest=parser.parse_known_args(argv)
+    if args.build_jobs != 'auto':
+        rest.extend(['--build-jobs', args.build_jobs])
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',args.run_id):
         parser.error('--run-id must be a safe 1..64 character label')
     root=Path(args.finish).resolve() if args.finish else output_root(args)

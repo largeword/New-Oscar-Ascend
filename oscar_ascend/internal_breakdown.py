@@ -151,7 +151,10 @@ class Observer:
             if self.session:
                 # Device context may be poisoned; do not conceal original error.
                 try:self.close()
-                except BaseException:pass
+                except BaseException as close_error:
+                    self.errors.append(f'diagnostic cleanup failed: {close_error}')
+                    if hasattr(error, 'add_note'):
+                        error.add_note(self.errors[-1])
         else:self.poll()
 
     @contextmanager
@@ -243,8 +246,8 @@ class OpsProxy:
         if name in self.observer.operators:
             if name not in self.cache:self.cache[name]=lambda *args:self.observer.route(name,args)
             return self.cache[name]
-        if name.startswith('attention_cv_official'):
-            raise RuntimeError(f'active CV operator lacks internal diagnostic clone: {name}')
+        if name.startswith(('attention_cv_official', 'store_aligned_int2')):
+            raise RuntimeError(f'active operator lacks internal diagnostic clone: {name}')
         return getattr(self.original,name)
 
 

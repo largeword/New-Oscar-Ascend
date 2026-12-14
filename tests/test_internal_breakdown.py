@@ -1,4 +1,4 @@
-"""Host-only diagnostic ABI/lifecycle tests; not NPU timing acceptance."""
+"""Archive #176/#180. Host diagnostic ABI and lifecycle checks."""
 import importlib.util
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ import pytest
 from oscar_ascend import internal_breakdown as internal, plugin
 from oscar_ascend.internal_breakdown_schema import (
     ACTORS, HEADER_WORDS, MAX_SAMPLES, PHASES, RECORD_WORDS,
-    STATE_WORDS, bank_words, decode_bank,
+    STATE_WORDS, V1_PHASES, bank_words, decode_bank,
 )
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -22,7 +22,7 @@ def raw_bank(actor=0, mixed=True, samples=8, node=1):
     core,engine,lane=(actor//3,actor%3,actor%3-1) if mixed else (actor,1,0)
     raw[base:base+2]=[3,1]
     start=base+STATE_WORDS
-    raw[start:start+HEADER_WORDS]=[0x4f534349,1,actor,engine,core,lane,100,80,0,1,
+    raw[start:start+HEADER_WORDS]=[0x4f534349,2,actor,engine,core,lane,100,80,0,1,
                                   2,0,1000,1100,3,node,4,samples,len(PHASES),RECORD_WORDS,int(mixed),0,0,0]
     raw[start+HEADER_WORDS:start+HEADER_WORDS+2]=[80,1]
     return raw
@@ -35,7 +35,29 @@ def test_actor_accounting_and_fixed_graph_stride(actor,mixed):
         assert result['counters_valid'] and result['actors'][0]['other_ticks']==20
         assert result['actors'][0]['core']==(actor//3 if mixed else actor)
     assert bank_words(1)==bank_words(8)
-    assert bank_words()*8*22<64*1024**2
+    assert bank_words()*8*24<64*1024**2
+
+
+def test_v1_never_reports_new_phases_and_v2_counts_are_separate():
+    raw = raw_bank()
+    offset = STATE_WORDS + HEADER_WORDS
+    raw[offset] = 50
+    start = offset + 2 * PHASES.index("header_read")
+    raw[start:start + 4] = [10, 2, 20, 5]
+    decoded = decode_bank(raw, 8, 3)
+    assert decoded["counters_valid"]
+    actor = decoded["actors"][0]
+    assert actor["phase_counts"]["header_read"] == 2
+    assert actor["phase_ticks"]["first_pass_load"] == 20
+    assert actor["phase_counts"]["first_pass_load"] == 5
+    assert actor["phase_ticks"]["task_metadata"] == 0
+    raw[STATE_WORDS + 1] = 1
+    assert not decode_bank(raw, 8, 3)["counters_valid"]
+    raw[STATE_WORDS + 18] = len(V1_PHASES)
+    raw[offset] = 80
+    old = decode_bank(raw, 8, 3)
+    assert old["counters_valid"]
+    assert "header_read" not in old["actors"][0]["phase_counts"]
 
 
 @pytest.mark.parametrize('offset,value',[(0,0),(2,2),(3,8),(4,100),(5,3),(6,0),(7,81),(8,1),
@@ -66,9 +88,13 @@ def test_generated_clones_cover_current_kernel_routes(generated):
     data,target=generated
     c16 = (target / 'attention_cv_official_pipeline_cluster16.cpp').read_text()
     header = c16.split('uint32_t TaskHeaderMask(', 1)[1].split('void LoadTask(', 1)[0]
-    assert 'Scope diagScope(timer,oscar_internal::TaskMetadata,oscar_internal::None)' in header
-    assert len(data['sources'])==9 and len(data['operators'])==11
-    assert len(set(data['operators']))==11
+    assert header.index('return 0xFU;') < header.index('oscar_internal::HeaderRead') < header.index('DataCopy(')
+    assert c16.count('LoadTask(id,oscar_internal::FirstPassLoad);') == 1
+    assert c16.count('LoadTask(id);') == 1 and 'LoadTask(candidateId);' in c16
+    assert 'int diagPhase=oscar_internal::TaskMetadata' in c16
+    assert 'Scope diagScope(timer,diagPhase,oscar_internal::None)' in c16
+    assert len(data['sources'])==10 and len(data['operators'])==12
+    assert len(set(data['operators']))==12
     for name in ('attention_cv_official_decode_out','attention_cv_official_decode_q1_out',
                  'attention_cv_official_pipeline_cluster4_out','attention_cv_official_resident_cluster4_out',
                  'attention_cv_official_pipeline_cluster16_out','prepare_official_attention_tasks_out'):
@@ -87,6 +113,34 @@ def test_generated_clones_cover_current_kernel_routes(generated):
     assert 'diagTicks.numel()==96*(8+8*128)' in bindings
     assert 'Tensor(z!) diag_ticks, Tensor diag_selector, int diag_node' in bindings
     assert 'status_guard' not in '\n'.join(data['kernels'])
+
+
+def test_both_aligned_writers_reach_their_instrumented_launch_once(generated):
+    data, target = generated
+    binding = (target / 'aligned_store_bindings.cpp').read_text()
+    assert 'std::nullopt,diagTicks,diagSelector,diagNode)' in binding
+    for name in ('store_aligned_int2', 'store_aligned_int2_runs'):
+        op = name + '_out'
+        assert op in data['operators']
+        assert data['operator_sources'][op]['source'] == f'csrc/kernels/{name}.cpp'
+        assert binding.count(f'oscar_ascend::{name}_launch_diagnostic(') == 1
+        assert f'{name}_launch(' not in binding
+        kernel = (target / (name + '.cpp')).read_text()
+        assert kernel.count('quant_.diagnosticRecorder=&timer;') == 1
+        assert 'oscar_internal::Quantize' in kernel and 'oscar_internal::Pack' in kernel
+    assert 'Tensor(f!)? counters, *, Tensor(z!) diag_ticks' in binding
+    assert 'counters.has_value()?counters->data_ptr():status.data_ptr()' in binding
+    assert 'StoreAlignedImpl<true>' in binding
+
+
+def test_cleanup_retains_secondary_and_initial_errors(tmp_path):
+    observer = lightweight_observer(tmp_path)
+    observer.session = {'session_id': 's'}
+    def fail():
+        raise OSError('bad file')
+    observer.close = fail
+    observer.end_step(ValueError('model failed'))
+    assert observer.errors == ['ValueError: model failed', 'diagnostic cleanup failed: bad file']
 
 
 def lightweight_observer(tmp_path):

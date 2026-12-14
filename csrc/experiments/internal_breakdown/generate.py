@@ -1,6 +1,6 @@
 """Generate independent current-source diagnostics; never rewrite production kernels.
 
-Archive #145/#157/#164/#172 and D.4: all original arithmetic, DMA handoffs,
+Archive #145/#157/#164/#172/#176/#180 and D.4: all original arithmetic, DMA handoffs,
 status domains and guard sources remain intact. Extra completion scopes alter
 overlap deliberately. Generated sources bind their input SHA and scope map.
 """
@@ -115,7 +115,7 @@ def split_support_phases(text, filename):
         for anchor,replace in replacements.items():
             if text.count(anchor)!=1:raise ValueError(f"merge phase anchor changed: {anchor}")
             text=text.replace(anchor,replace)
-    elif filename=="store_aligned_int2.cpp":
+    elif filename in ("store_aligned_int2.cpp", "store_aligned_int2_runs.cpp"):
         text=re.sub(r"oscar_striped_store_simd_pack::PackCodes\([^;]*;",
             lambda m:"{oscar_internal::Scope diagPack(*diagnosticRecorder,oscar_internal::Pack,oscar_internal::Vector);"+m[0]+"}",text)
     elif filename=="attention_official_tasks.cpp":
@@ -128,7 +128,6 @@ CV_SCOPES = {
     "Init": ("oscar_internal::InitPhase", "None"),
     "Process": ("oscar_internal::ProcessOther", "None"),
     "LoadTask": ("oscar_internal::TaskMetadata", "None"),
-    "TaskHeaderMask": ("oscar_internal::TaskMetadata", "None"),
     "IsClusterMember": ("oscar_internal::TaskMetadata", "None"),
     "LoadQueries": ("oscar_internal::QueryLoad", "Store"),
     "LoadPacked": ("oscar_internal::HistoryLoad", "Load"),
@@ -161,10 +160,36 @@ CV_SCOPES = {
 }
 
 
+def split_c16_scan(text):
+    """Instrument only the two top-level reads, never the membership probes."""
+    # The original reads already wait for MTE2 before scalar consumption.
+    # Do not count the disabled/unsupported stride return as a header read.
+    replacements = (
+        ("return 0xFU;\n    uint32_t mask=0;",
+         "return 0xFU;\n    oscar_internal::Scope diagHeader(timer,oscar_internal::HeaderRead);\n    uint32_t mask=0;"),
+        ("void LoadTask(int64_t id)", "void LoadTask(int64_t id,int diagPhase=oscar_internal::TaskMetadata)"),
+        ("LoadTask(id);\n        if(qcount==0)",
+         "LoadTask(id,oscar_internal::FirstPassLoad);\n        if(qcount==0)"),
+    )
+    for anchor, replacement in replacements:
+        if text.count(anchor) != 1:
+            raise ValueError(f"C16 scan anchor changed: {anchor}")
+        text = text.replace(anchor, replacement)
+    return text
+
+
 def kernel_clone(path, out):
     original = path.read_text()
     text = original
     cv = "attention_cv" in path.name
+    runs = path.name == "store_aligned_int2_runs.cpp"
+    if runs:
+        # Inline the actual shared quantizer only in the diagnostic copy. Its
+        # recorder changes the class layout, so keep the type local (#176).
+        quantizer = (path.parent / "aligned_writer_quantizer.h").read_text()
+        quantizer = quantizer.replace("#pragma once", "").replace(
+            "namespace oscar_aligned_store {", "namespace { namespace oscar_aligned_store {")
+        text = text.replace('#include "aligned_writer_quantizer.h"', quantizer + "\n}")
     # Resolve this source's simple symbol aliases before creating new symbols.
     for old, new in re.findall(r"^#define (\w+) (\w+)\s*$", text, re.M):
         if old.endswith(("_launch", "_kernel")):
@@ -183,17 +208,22 @@ def kernel_clone(path, out):
             text = text.replace("class ClipQuantize {", "class ClipQuantize {\n public: oscar_internal::Recorder* diagnosticRecorder=nullptr;")
         else:
             text = text.replace("class " + cls + " {", "class " + cls + " {\n public: oscar_internal::Recorder timer;")
-    text = text.replace('using namespace oscar_ascend_device;', '#include "'+str(HERE / "timer.h")+'"\nusing namespace oscar_ascend_device;', 1)
+    text = '#include "' + str(HERE / "timer.h") + '"\n' + text
     if cv:
         text=softmax_scopes(text)
-        text, applied = scope_functions(text, CV_SCOPES)
+        scopes = CV_SCOPES
+        if path.name == "attention_cv_official_pipeline_cluster16.cpp":
+            text = split_c16_scan(text)
+            scopes = dict(CV_SCOPES, LoadTask=("diagPhase", "None"))
+        text, applied = scope_functions(text, scopes)
         for required in ("Init", "Process", "LoadTask", "Softmax", "Unpack"):
             if required not in applied:
                 raise ValueError(f"{path.name}: missing phase anchor {required}")
     else:
         if "ClipQuantize" in classes:
             # Its Process/Merge scopes share AlignedStore's current invocation.
-            a = text.index("class ClipQuantize {"); b = text.index("class AlignedStore {")
+            a = text.index("class ClipQuantize {")
+            b = text.index("class AlignedStoreRuns {" if runs else "class AlignedStore {")
             child, applied_child = scope_functions(text[a:b], {"Process":("oscar_internal::Quantize","Vector"),"Merge":("oscar_internal::Quantize","Vector")})
             child = child.replace("diagScope(timer,", "diagScope(*diagnosticRecorder,")
             text = text[:a] + child + text[b:]
@@ -204,8 +234,11 @@ def kernel_clone(path, out):
                   "Publish":("oscar_internal::OutputPublish","Store"),"Read":("oscar_internal::MetadataRead","Load"),
                   "WriteRaw":("oscar_internal::RawStore","Store"),"WriteTag":("oscar_internal::TagCommit","Store")}
         # Do not instrument ClipQuantize twice.
-        boundary=text.index("class AlignedStore {") if "ClipQuantize" in classes else 0
+        scopes["ReadTokens"] = ("oscar_internal::MetadataRead","Load")
+        boundary=text.index("class AlignedStore") if "ClipQuantize" in classes else 0
         tail, applied=scope_functions(text[boundary:],scopes);text=text[:boundary]+tail
+        if "ClipQuantize" in classes:
+            applied.extend(applied_child)
         text=split_support_phases(text,path.name)
     # Narrow calls are nested, so their time is removed from containing phases.
     for pattern, phase, drain in ((r"CrossCoreWaitFlag\([^;]*\);","CrossWait","None"),
@@ -269,7 +302,11 @@ def binding_clone(source, names, out, declarations):
         # Same owner as the first original tensor; no runtime host readback.
         owner=re.search(r"const at::Tensor&\s*(\w+)",body)[1]
         check='\n  TORCH_CHECK(diagTicks.device()=='+owner+'.device() && diagTicks.scalar_type()==at::kLong && diagTicks.is_contiguous() && diagTicks.numel()==96*(8+8*128),"invalid diagnostic bank");\n  TORCH_CHECK(diagSelector.device()=='+owner+'.device() && diagSelector.scalar_type()==at::kLong && diagSelector.is_contiguous() && diagSelector.numel()==8,"invalid diagnostic selector");\n  TORCH_CHECK(diagNode>0,"invalid diagnostic node");\n'
-        body=body[:brace+1]+check+body[brace+1:]
+        if name == "StoreAligned":
+            # Both entry points validate the bank inside StoreAlignedImpl.
+            body=insert_calls(body,r"\bStoreAlignedImpl<false>\s*\(",",diagTicks,diagSelector,diagNode")
+        else:
+            body=body[:brace+1]+check+body[brace+1:]
         body=insert_calls(body,r"(?:\bLaunch|oscar_ascend::\w+_launch)\s*\(",",diagTicks.data_ptr(),diagSelector.data_ptr(),diagNode")
         body=re.sub(r"\b(\w+_launch)\b",r"\1_diagnostic",body)
         functions.append(body)
@@ -298,11 +335,12 @@ def generate(directory):
         raise ValueError("diagnostics must be generated outside source/reference trees")
     directory.mkdir(parents=True,exist_ok=True)
     sources=["attention_cv_official_perf_cluster4.cpp","attention_cv_official_perf_cluster16.cpp",
-             "attention_cv_official_decode.cpp","attention_official_tasks.cpp","store_aligned_int2.cpp","merge_lse_bf16.cpp",
+             "attention_cv_official_decode.cpp","attention_official_tasks.cpp","store_aligned_int2.cpp",
+             "store_aligned_int2_runs.cpp","merge_lse_bf16.cpp",
              "attention_cv_official_pipeline_cluster4.cpp","attention_cv_official_resident_cluster4.cpp",
              "attention_cv_official_pipeline_cluster16.cpp"]
     records=[kernel_clone(ROOT/'csrc/kernels'/name,directory/name) for name in sources]
-    headers=["oscar_official_decode_launch.h","oscar_official_perf_cluster_launch.h","oscar_official_tasks_launch.h","oscar_aligned_store_launch.h","oscar_merge_bf16_launch.h","oscar_official_pipeline_cluster_launch.h"]
+    headers=["oscar_official_decode_launch.h","oscar_official_perf_cluster_launch.h","oscar_official_tasks_launch.h","oscar_aligned_store_launch.h","oscar_aligned_store_runs_launch.h","oscar_merge_bf16_launch.h","oscar_official_pipeline_cluster_launch.h"]
     decl=[]
     for name in headers:
         text=(ROOT/'csrc/include'/name).read_text()
@@ -318,7 +356,7 @@ def generate(directory):
     (directory/'diagnostic_launch.h').write_text('#pragma once\n#include <cstdint>\nnamespace oscar_ascend {\n'+'\n'.join(decl)+'\n}\n')
     specifications=[("official_attention_bindings.cpp",["AttentionStriped","PrepareOfficial"]),
        ("official_perf_attention_bindings.cpp",["AttentionStripedCluster"]),
-       ("aligned_store_bindings.cpp",["StoreAligned","CopyQuery"]),
+       ("aligned_store_bindings.cpp",["StoreAlignedImpl","StoreAligned","CopyQuery"]),
        ("merge_bf16_bindings.cpp",["MergeBf16"]),
        ("official_pipeline_attention_bindings.cpp",["AttentionStripedCluster"])]
     ops=[];bindings=[]
@@ -327,6 +365,7 @@ def generate(directory):
     op_sources={}
     for op in ops:
         if "prepare" in op:source="attention_official_tasks.cpp"
+        elif op=="store_aligned_int2_runs_out":source="store_aligned_int2_runs.cpp"
         elif "store_aligned" in op or "copy_validate_bf16_query" in op:source="store_aligned_int2.cpp"
         elif "merge" in op:source="merge_lse_bf16.cpp"
         elif "pipeline_cluster16" in op:source="attention_cv_official_pipeline_cluster16.cpp"
@@ -337,7 +376,7 @@ def generate(directory):
         elif "decode" in op:source="attention_cv_official_decode.cpp"
         else:raise ValueError(f"operator source mapping missing: {op}")
         op_sources[op]=next(r for r in records if Path(r['source']).name==source)
-    manifest=dict(schema_id="oscar_internal_cycles_v1",sources=records,operators=ops,operator_sources=op_sources,bindings=bindings,
+    manifest=dict(schema_id="oscar_internal_cycles_v2",sources=records,operators=ops,operator_sources=op_sources,bindings=bindings,
                   header=str(directory/'diagnostic_launch.h'),kernels=[r['generated'] for r in records],
                   unavailable=["native library internal phases, including BF16 rotation/final-inverse matmul",
                                "copy_validate_current whole-kernel boundary only"])
