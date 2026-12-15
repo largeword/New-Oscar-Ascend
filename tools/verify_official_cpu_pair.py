@@ -2,12 +2,15 @@
 
 Uses the existing CANN CPU-debug fixture and its independent oracle. Build
 both trees with their own headers, including attention_aligned_unpack.h.
-For serving C16, run the same port binary twice with flag 0x10 off and on.
+For serving C16, exercise prefilter (0x10) and early PV (0x20) independently
+on the same port binary. Use --baseline 17fc96c for the prefilter-on control.
 No service, device access, modification of a checkout, or timing experiment.
 """
 from __future__ import annotations
 
 import argparse
+import ast
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -15,6 +18,10 @@ from pathlib import Path
 import platform
 import struct
 import subprocess
+from threading import Event
+
+from tools.cpu_debug_budget import check_budget, headroom, run_checked
+from tools.startup_threads import resolve_workers
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "6817f82cad1329903774933c6bfb8c3a76a2044f"
@@ -22,7 +29,19 @@ EXPERIMENT = Path("csrc/experiments/official_math_20261021")
 PIPELINE = Path("csrc/experiments/cluster_pipeline_20261113")
 CASES = ("q4:0", "q4:0:full", "q4:1", "q4:0:fault", "q1:0", "q1:1",
          "q1:0:full", "q1:1:full", "q1:1:fault", "c4:0", "c4:1:fault", "c16:0", "c16:1:fault",
-         "c4:0:serving", "c16:0:serving", "c16:0:fault:serving")
+         "c4:0:serving", "c16:0:serving", "c16:0:fault:serving",
+         "c16:0:two:serving", "c16:1:multi:serving", "c16:1:multi:fault:serving")
+
+
+def c16_geometry(case):
+    # One C16 cluster owns 16 * 21 tokens at GQA6. Use one core for two
+    # consecutive clusters so the same flag bank must be reusable at exit.
+    if "two" in case.split(":"):
+        return dict(context=576, clusters=2, cores=1, corrupt_position=80)
+    if "multi" in case.split(":"):
+        # Two KV256 rounds plus 64 rows. Corrupt lane 1 in the last round.
+        return dict(context=640, clusters=1, cores=2, corrupt_position=592)
+    return dict(context=96, clusters=1, cores=2, corrupt_position=80)
 
 
 def build(root, sdk, arm, cases, baseline=BASE):
@@ -52,11 +71,11 @@ def build(root, sdk, arm, cases, baseline=BASE):
     include = sdk / f"{platform.machine()}-linux/asc/include"
     def compile_pair(project, folder, *targets):
         output = root / arm / folder
-        subprocess.run(["cmake", "-S", root / arm / project, "-B", output,
-                        "-DSOC_VERSION=ascend910b4", f"-DASCEND_HOME_PATH={sdk}",
-                        "-DOSCAR_OFFICIAL_CPU_DEBUG=ON",
-                        f"-DCMAKE_CXX_FLAGS=-DASCENDC_NPUCHK_OFF -I{include}"], check=True)
-        subprocess.run(["cmake", "--build", output, "--parallel", "6", *targets], check=True)
+        run_checked(["cmake", "-S", root / arm / project, "-B", output,
+                     "-DSOC_VERSION=ascend910b4", f"-DASCEND_HOME_PATH={sdk}",
+                     "-DOSCAR_OFFICIAL_CPU_DEBUG=ON",
+                     f"-DCMAKE_CXX_FLAGS=-DASCENDC_NPUCHK_OFF -I{include}"])
+        run_checked(["cmake", "--build", output, "--parallel", str(resolve_workers()), *targets])
     if any(not case.endswith(":serving") for case in cases):
         compile_pair(EXPERIMENT, "functional")
     if serving:
@@ -65,10 +84,26 @@ def build(root, sdk, arm, cases, baseline=BASE):
     return hashes
 
 
-def case_arms(case):
+def c16_baseline_mask(variants):
+    """Use the C16 features present in the control revision's candidate preset."""
+    # Inspect the old preset without importing or executing historical code.
+    preset = next(stmt.value for stmt in ast.parse(variants).body
+                  if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Dict)
+                  and any(isinstance(t, ast.Name) and t.id == "FEATURE_FLAGS" for t in stmt.targets))
+    features = {item.value for item in preset.values if isinstance(item, ast.Constant)}
+    mask = 15
+    for key, bit in (("experimental_c16_task_prefilter", 16), ("experimental_c16_early_pv", 32)):
+        if key in features:
+            mask |= bit
+    return mask
+
+
+def case_arms(case, base_mask=15):
     """Map each output directory to the build and its optional serving mask."""
     if case.startswith("c16:") and case.endswith(":serving"):
-        return {"base": ("base", 15), "port_off": ("port", 15), "port": ("port", 31)}
+        return {"base": ("base", base_mask),
+                "port_off": ("port", 15), "port_prefilter": ("port", 31),
+                "port_early_pv": ("port", 47), "port": ("port", 63)}
     mask = 15 if case.endswith(":serving") else None
     return {"base": ("base", mask), "port": ("port", mask)}
 
@@ -91,13 +126,33 @@ def compare(directory, case):
     return digests
 
 
-def check_c16_tasks(output):
+def check_c16_tasks(output, case="c16:0:serving"):
     # GQA6, split=1. The prepare kernel emits the same count per source.
     # A zero denotes a follower, while a negative count still needs handling.
-    counts = [task[1] for task in struct.iter_unpack("<16q", (output / "tasks.bin").read_bytes())]
-    expected = ([21] * 3 + [0] * 60) * 16 + [1] * 3 + [-1] * 3
-    if counts != expected:
+    geometry = c16_geometry(case)
+    context, members = geometry["context"], geometry["clusters"] * 16
+    tasks = list(struct.iter_unpack("<16q", (output / "tasks.bin").read_bytes()))
+    expected = ([21] * 3 + [0] * 60) * members + [1] * 3 + [-1] * 3
+    if [task[1] for task in tasks] != expected:
         raise ValueError(f"{output}: C16 leader, follower, tail or padding coverage missing")
+    for member in range(members + 1):
+        token = member * 21
+        leader = (token, 21 if member < members else 1, 0, 64, context, 0, 0, 0, context, 0, 0)
+        if tasks[token * 3][:11] != leader:
+            raise ValueError(f"{output}: C16 history range/ownership differs at token {token}")
+
+
+def check_c16_stats(output, case):
+    # Counters come from the AIC after IsClusterMember. Task counts alone
+    # would not catch a fallback to only independent single-query groups.
+    geometry = c16_geometry(case)
+    clusters = geometry["clusters"]
+    tiles = (geometry["context"] - 64 + 255) // 256
+    stats = list(struct.iter_unpack("<8q", (output / "cluster_stats.bin").read_bytes()))
+    expected = (clusters, 16 * clusters, 1, tiles * clusters, 15 * tiles * clusters,
+                tiles, 16 * clusters, clusters)
+    if len(stats) != geometry["cores"] or tuple(map(sum, zip(*stats))) != expected:
+        raise ValueError(f"{output}: C16 actual cluster/tile counters differ from {expected}")
 
 
 def check_q1_tiles(inputs, output):
@@ -111,7 +166,7 @@ def check_q1_tiles(inputs, output):
         raise ValueError(f"{output}: Q1 GQA6 full and partial tile coverage missing")
 
 
-def run_case(root, case):
+def prepare_inputs(root, case):
     import torch
     from csrc.experiments.official_math_20261021 import fixture
 
@@ -120,7 +175,6 @@ def run_case(root, case):
     directory = root / case.replace(":", "-")
     inputs = directory / "input"
     if family in ("q4", "q1"):
-        unit = "decode"
         fixture.make_decode(inputs, family, fault)
         if extra == ["full"]:
             # A single fixture split covers a completely visible KV256
@@ -134,27 +188,71 @@ def run_case(root, case):
             data["spec"].splits = 1
             torch.save(data, spec)
     else:
-        unit = "clusters"
-        fixture.make_cluster(inputs, family, fault)
-    for arm, (build_arm, mask) in case_arms(case).items():
-        out = directory / arm
-        out.mkdir()
-        binary = root / build_arm / "functional" / f"oscar_official_{unit}_cpu"
-        env = os.environ.copy()
-        if mask is not None:
-            binary = root / build_arm / "serving" / "oscar_cluster_pipeline_resident"
-            env.update(OSCAR_TEST_OPT_MASK=str(mask), OSCAR_TEST_LAZY_ACC="1")
-        cmd = [binary, family, inputs, out, mode]
-        with (out / "cpu.log").open("w") as log:
-            subprocess.run([*cmd, "prepare-only"], cwd=out, env=env, stdout=log,
-                           stderr=subprocess.STDOUT, check=True)
-            if family == "c16" and mask is not None:
-                check_c16_tasks(out)
-            fixture.golden(inputs, out, int(mode))
-            subprocess.run(cmd, cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-        if family == "q1" and extra == ["full"]:
-            check_q1_tiles(inputs, out)
-    return compare(directory, case)
+        geometry = c16_geometry(case) if family == "c16" else {}
+        fixture.make_cluster(inputs, family, fault, **geometry)
+
+
+def run_arm(root, case, arm, build_arm, mask, cancel=None):
+    from csrc.experiments.official_math_20261021 import fixture
+
+    family, mode, *extra = case.split(":")
+    unit = "decode" if family in ("q4", "q1") else "clusters"
+    directory = root / case.replace(":", "-")
+    inputs = directory / "input"
+    out = directory / arm
+    out.mkdir()
+    binary = root / build_arm / "functional" / f"oscar_official_{unit}_cpu"
+    env = os.environ.copy()
+    if mask is not None:
+        binary = root / build_arm / "serving" / "oscar_cluster_pipeline_resident"
+        env.update(OSCAR_TEST_OPT_MASK=str(mask), OSCAR_TEST_LAZY_ACC="1")
+    cmd = [binary, family, inputs, out, mode]
+    with (out / "cpu.log").open("w") as log:
+        options = dict(cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, cancel=cancel)
+        run_checked([*cmd, "prepare-only"], **options)
+        if family == "c16" and mask is not None:
+            check_c16_tasks(out, case)
+        fixture.golden(inputs, out, int(mode))
+        run_checked(cmd, **options)
+    if family == "q1" and extra == ["full"]:
+        check_q1_tiles(inputs, out)
+    if family == "c16" and mask is not None:
+        check_c16_stats(out, case)
+
+
+def wave_width(case, requested, remaining):
+    # Long C16 simulations have exceeded 9 GiB per actor in this SDK.
+    # Estimate 12 GiB per actor for these cases. Shorter fixtures have
+    # smaller histories. These estimates do not set OS allocation limits.
+    long_cluster = case.startswith("c16:") and ("multi" in case or "two" in case)
+    estimate = (36 if long_cluster else 12) * 1024**3
+    if remaining < estimate:
+        raise MemoryError(f"{case}: estimated working set exceeds remaining 80% memory budget")
+    return min(requested, remaining // estimate)
+
+
+def verify_cases(root, cases, base_mask, report, path, workers=2):
+    for case in cases:
+        check_budget()
+        prepare_inputs(root, case)
+        pending = list(case_arms(case, base_mask).items())
+        while pending:
+            remaining = headroom()
+            count = wave_width(case, min(workers, len(pending)), remaining)
+            print(f"{case} workers={count} available_budget_gib={remaining/1024**3:.1f}", flush=True)
+            cancel = Event()
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                try:
+                    futures = [pool.submit(run_arm, root, case, arm, build_arm, mask, cancel)
+                               for arm, (build_arm, mask) in pending[:count]]
+                    for future in futures:
+                        future.result()
+                finally:
+                    cancel.set()
+            del pending[:count]
+        report["cases"][case] = compare(root / case.replace(":", "-"), case)
+        path.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"{case} bitwise identical", flush=True)
 
 
 def main():
@@ -162,7 +260,10 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for paired builds and fixtures")
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--baseline", default=BASE, help="Git revision for the base arm (default 6817f82)")
+    parser.add_argument("--workers", type=int, default=2, help="requested CPU Debug concurrency within 80%% of RAM")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be positive")
     baseline = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"],
         cwd=ROOT, text=True).strip()
@@ -173,17 +274,27 @@ def main():
               "sources": {}, "cases": {}, "status": "incomplete"}
     path = root / "pair.json"
     cases = dict.fromkeys(args.case or CASES)
+    base_mask = 15
+    if any(case.startswith("c16:") and case.endswith(":serving") for case in cases):
+        variants = subprocess.check_output(
+            ["git", "show", f"{baseline}:tools/serving_variants.py"], cwd=ROOT, text=True)
+        base_mask = c16_baseline_mask(variants)
     report["serving_arms"] = {
         case: {arm: {"build": source, "optimization_mask": mask, "lazy_acc_init": 1}
-               for arm, (source, mask) in case_arms(case).items()}
+               for arm, (source, mask) in case_arms(case, base_mask).items()}
         for case in cases if case.endswith(":serving")}
-    for arm in ("base", "port"):
-        report["sources"][arm] = build(root, sdk, arm, cases, baseline)
+    report["c16_geometry"] = {case: c16_geometry(case) for case in cases
+                              if case.startswith("c16:") and case.endswith(":serving")}
+    path.write_text(json.dumps(report, indent=2) + "\n")
+    try:
+        for arm in ("base", "port"):
+            report["sources"][arm] = build(root, sdk, arm, cases, baseline)
+            path.write_text(json.dumps(report, indent=2) + "\n")
+        verify_cases(root, cases, base_mask, report, path, args.workers)
+    except BaseException as error:
+        report.update(status="failed", error=f"{type(error).__name__}: {error}")
         path.write_text(json.dumps(report, indent=2) + "\n")
-    for case in cases:
-        report["cases"][case] = run_case(root, case)
-        path.write_text(json.dumps(report, indent=2) + "\n")
-        print(f"{case} bitwise identical", flush=True)
+        raise
     report["status"] = "passed"
     path.write_text(json.dumps(report, indent=2) + "\n")
 

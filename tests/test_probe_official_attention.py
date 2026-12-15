@@ -282,7 +282,8 @@ def candidate_receipt(config):
                                       kv_bypass=True,stable_addresses=True)
     report['runtime_precision']=probe.runtime_precision(config)
     report['operator_families']=probe.operators_for_config(config)
-    c16_mask = 31 if config['experimental_c16_task_prefilter'] else 15
+    c16_mask = 15 | (16 if config['experimental_c16_task_prefilter'] else 0) | (
+        32 if config['experimental_c16_early_pv'] else 0)
     report['attention_bundle']={'optimization_mask':15, 'c16_optimization_mask':c16_mask,
                                'merge_bf16_output':True,'inverse_copy_elision':True,
                                'c4_resident_kv':True,'lazy_acc_init':True}

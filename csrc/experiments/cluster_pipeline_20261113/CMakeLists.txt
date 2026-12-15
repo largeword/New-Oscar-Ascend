@@ -1,5 +1,5 @@
 # Archive #126/#129/#145/#148/#154/#157/#164/#172/#175: real CPU-debug only.
-# D.4: test the C16 descriptor scan, keep bounded KV tiles, leave the old
+# D.4: test the C16 descriptor scan and early PV, keep bounded KV tiles, leave the old
 # full restore and store paths untouched, and compare bytes without timing.
 cmake_minimum_required(VERSION 3.18)
 project(oscar_cluster_pipeline_pair LANGUAGES CXX)
@@ -22,7 +22,7 @@ foreach(family control pipeline resident)
   else()
     set(c4 official_${family})
     set(c16 official_pipeline)
-    set(mask_limit "(mode==\"c16\"?31:15)")
+    set(mask_limit "(mode==\"c16\"?63:15)")
     set(extra_declarations "int32_t,int32_t")
     set(extra_arguments "optimizationMask,lazyAccInit")
   endif()

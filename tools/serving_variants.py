@@ -14,6 +14,7 @@ FEATURE_FLAGS = {
     **{flag.removeprefix("experimental_"): flag for flag in ATTENTION_FLAGS.values()},
     "c4_resident_kv": "experimental_c4_resident_kv",
     "c16_task_prefilter": "experimental_c16_task_prefilter",
+    "c16_early_pv": "experimental_c16_early_pv",
     "cluster_lazy_acc_init": "experimental_cluster_lazy_acc_init",
     "cluster_resident_stats": "experimental_cluster_resident_stats",
     "cluster_cached_softmax_tiling": "experimental_cluster_cached_softmax_tiling",
@@ -95,6 +96,8 @@ def _restore_owned_scheduler(selected):
 def add_attention_options(parser, *, qualification=False):
     parser.add_argument("--disable-c16-task-prefilter", action="store_true",
                         help="candidate only: disable C16 task prefiltering without changing --attention-opts")
+    parser.add_argument("--disable-c16-early-pv", action="store_true",
+                        help="candidate only: wait for all C16 probabilities before loading V")
     parser.add_argument("--attention-opts", metavar="2,3,4|none",
                         help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
     group = parser.add_mutually_exclusive_group() if qualification else parser
@@ -106,7 +109,8 @@ def add_attention_options(parser, *, qualification=False):
 
 
 def variant_config(config: dict, variant: str | None, *, attention_opts: str | None = None,
-                   current_fia: str | None = None, disable_c16_task_prefilter: bool = False) -> dict:
+                   current_fia: str | None = None, disable_c16_task_prefilter: bool = False,
+                   disable_c16_early_pv: bool = False) -> dict:
     if not isinstance(config, dict):
         raise ValueError("target config must be an object")
     if variant not in {None, "baseline", "candidate", "native"}:
@@ -164,12 +168,14 @@ def variant_config(config: dict, variant: str | None, *, attention_opts: str | N
             # The same complete candidate bundle is used by direct serving
             # and observation. Baseline/native clear every experimental flag.
             selected[flag] = variant == "candidate"
-    if type(disable_c16_task_prefilter) is not bool:
-        raise ValueError("disable_c16_task_prefilter must be an explicit boolean")
-    if disable_c16_task_prefilter:
-        if variant != "candidate":
-            raise ValueError("--disable-c16-task-prefilter requires --variant candidate")
-        selected["experimental_c16_task_prefilter"] = False
+    for feature, disabled in (("c16_task_prefilter", disable_c16_task_prefilter),
+                              ("c16_early_pv", disable_c16_early_pv)):
+        if type(disabled) is not bool:
+            raise ValueError(f"disable_{feature} must be an explicit boolean")
+        if disabled:
+            if variant != "candidate":
+                raise ValueError(f"--disable-{feature.replace('_', '-')} requires --variant candidate")
+            selected[FEATURE_FLAGS[feature]] = False
     for flag in RESEARCH_FEATURE_FLAGS.values():
         if type(selected.get(flag, False)) is not bool:
             raise ValueError(f"{flag} must be an explicit boolean")
@@ -279,10 +285,11 @@ def variant_features(config: dict) -> dict:
             if feature in FEATURE_FLAGS or flag in config}
 
 
-def c16_task_prefilter_log(config: dict) -> str:
-    from oscar_ascend.ops.cv_dispatch import C16_PIPELINE_CV_OP, C16_TASK_PREFILTER, cluster_optimization_mask
+def c16_optimization_logs(config: dict) -> tuple[str, ...]:
+    from oscar_ascend.ops.cv_dispatch import C16_PIPELINE_CV_OP, C16_PIPELINE_FLAGS, cluster_optimization_mask
     mask = cluster_optimization_mask(config, C16_PIPELINE_CV_OP)
-    return f"[oscar] C16_TASK_PREFILTER enabled={int(bool(mask & C16_TASK_PREFILTER))} mask={mask}"
+    return tuple(f"[oscar] {flag.removeprefix('experimental_').upper()} enabled={int(bool(mask & bit))} mask={mask}"
+                 for flag, bit in C16_PIPELINE_FLAGS.items())
 
 
 def runtime_feature_summary(config: dict, variant: str | None) -> dict:

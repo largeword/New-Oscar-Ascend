@@ -189,6 +189,10 @@ def split_cv_calls(text, filename):
         c16 = filename.endswith("cluster16.cpp")
         p_waits = ([("kClusterP0+member%4", "WaitPReuse"), ("kClusterP0+slot", "WaitPTail")]
                    if c16 else [("kClusterP0+slot", "WaitPMember")])
+        if c16 and "const bool earlyPv=" in text:
+            # The two sites are mutually exclusive and consume the same four
+            # tokens. Keep the metric comparable across production masks.
+            p_waits.append(("kClusterP0+member-12", "WaitPTail"))
         waits["CubeCluster"] = [
             ("kClusterKvReady", "start==first?WaitKvFirst:WaitKvNext"),
             *p_waits, ("kVectorReady", "WaitFinal"),

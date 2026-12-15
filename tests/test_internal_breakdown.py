@@ -153,9 +153,12 @@ def test_cv_site_classification_is_exhaustive_and_rejects_drift(generated):
         assert "oscar_internal::Bf16HistoryKv" in source
         assert "oscar_internal::Bf16Probability" in source
         assert "oscar_internal::WaitKvFirst" in source and "oscar_internal::WaitKvNext" in source
-        if "cluster16" in name:
-            assert "oscar_internal::WaitPReuse" in source and "oscar_internal::WaitPTail" in source
-        elif "cluster4" in name:
+        if "cluster16" in path.name:
+            assert source.count("oscar_internal::WaitPReuse") == 1
+            # The mutually exclusive group and per-member tail sites are
+            # the same metric. The non-pipeline control has only one site.
+            assert source.count("oscar_internal::WaitPTail") == (2 if "pipeline" in path.name else 1)
+        elif "cluster4" in path.name:
             assert "oscar_internal::WaitPMember" in source
         else:
             assert "oscar_internal::WaitHistoryP" in source and "oscar_internal::WaitHistoryPv" in source

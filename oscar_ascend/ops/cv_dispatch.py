@@ -46,8 +46,13 @@ C4_RESIDENT_CV_OP = "attention_cv_official_resident_cluster4_out"
 CLUSTER_PIPELINE_CV_OPS = frozenset(CLUSTER_PIPELINE_CV_MAP.values()) | {C4_RESIDENT_CV_OP}
 C16_PIPELINE_CV_OP = CLUSTER_PIPELINE_CV_MAP["attention_cv_official_cluster16_out"]
 C16_TASK_PREFILTER = 16
+C16_EARLY_PV = 32
+C16_PIPELINE_FLAGS = {
+    "experimental_c16_task_prefilter": C16_TASK_PREFILTER,
+    "experimental_c16_early_pv": C16_EARLY_PV,
+}
 CLUSTER_PIPELINE_FLAGS = ("experimental_c4_resident_kv", "experimental_cluster_lazy_acc_init",
-                          "experimental_c16_task_prefilter")
+                          *C16_PIPELINE_FLAGS)
 CLUSTER_PERF_FLAGS = {
     "experimental_cluster_resident_stats": 1,
     "experimental_cluster_cached_softmax_tiling": 2,
@@ -58,7 +63,7 @@ OFFICIAL_FUSION_FLAGS = ("experimental_merge_bf16_output", "experimental_inverse
 
 
 def cluster_optimization_mask(config, operator=None):
-    """Return shared flags, plus the C16-only bit after operator selection (#148/#172)."""
+    """Add the C16-only bits after operator selection (#148/#172)."""
     mask = 0
     for flag, bit in CLUSTER_PERF_FLAGS.items():
         value = config.get(flag, False)
@@ -66,8 +71,13 @@ def cluster_optimization_mask(config, operator=None):
             raise ValueError(f"{flag} must be an explicit boolean")
         if value:
             mask |= bit
-    if operator == C16_PIPELINE_CV_OP and config.get("experimental_c16_task_prefilter", False):
-        mask |= C16_TASK_PREFILTER
+    if operator == C16_PIPELINE_CV_OP:
+        for flag, bit in C16_PIPELINE_FLAGS.items():
+            value = config.get(flag, False)
+            if type(value) is not bool:
+                raise ValueError(f"{flag} must be an explicit boolean")
+            if value:
+                mask |= bit
     return mask
 
 
@@ -82,8 +92,8 @@ def validate_attention_bundle(config):
         if value and not (config.get("experimental_cluster_finite_fastpath", False)
                           and config.get("experimental_official_math", False)):
             raise ValueError(f"{flag} requires cluster finite fastpath and official BF16 math")
-    if config.get("experimental_c16_task_prefilter", False) and not config.get("experimental_cluster_lazy_acc_init", False):
-        raise ValueError("experimental_c16_task_prefilter requires the lazy-acc C16 pipeline")
+        if value and flag in C16_PIPELINE_FLAGS and not config.get("experimental_cluster_lazy_acc_init", False):
+            raise ValueError(f"{flag} requires the lazy-acc C16 pipeline")
     for flag in OFFICIAL_FUSION_FLAGS:
         value = config.get(flag, False)
         if type(value) is not bool:

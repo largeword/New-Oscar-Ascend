@@ -43,7 +43,7 @@ if(OSCAR_INTERNAL_CPU)
   string(REPLACE "#define CV_CALL" [=[
     const char* maskText=std::getenv("OSCAR_CPU_MASK");
     const int32_t diagnosticMask=maskText?std::stoi(maskText):15;
-    if(diagnosticMask!=15 && !(diagnosticMask==31 && mode=="c16"))
+    if(diagnosticMask!=15 && !((diagnosticMask==31 || diagnosticMask==47 || diagnosticMask==63) && mode=="c16"))
       throw std::runtime_error("invalid diagnostic C16 comparison mask");
 #define CV_CALL]=] cv_probe "${cv_probe}")
   string(REPLACE "#undef CV_CALL" [=[#undef CV_CALL

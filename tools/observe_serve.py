@@ -23,7 +23,7 @@ from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_f
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
-from .serving_variants import (add_attention_options, c16_task_prefilter_log, variant_config,
+from .serving_variants import (add_attention_options, c16_optimization_logs, variant_config,
                                variant_features, runtime_feature_summary)
 from .model_config import add_model_arguments, apply_model_options
 
@@ -1209,7 +1209,8 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["diagnose_guard"] = True
         config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None),
                                 current_fia=getattr(model_options, "current_fia", None),
-                                disable_c16_task_prefilter=getattr(model_options, "disable_c16_task_prefilter", False))
+                                disable_c16_task_prefilter=getattr(model_options, "disable_c16_task_prefilter", False),
+                                disable_c16_early_pv=getattr(model_options, "disable_c16_early_pv", False))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
             status.update(measurement='operator_correctness_probe' if probe_only else 'service_correctness_and_passive_counters',
@@ -1248,7 +1249,8 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
         _terminal(f"[oscar] OBSERVE_START variant={variant} devices={','.join(map(str,config['devices']))} "
                   f"port={config['port']} log={log_dir} user_load_only=true")
         if variant == "candidate":
-            _terminal(c16_task_prefilter_log(config))
+            for line in c16_optimization_logs(config):
+                _terminal(line)
         _terminal("[oscar] PERF_RUNTIME_CONFIG "+json.dumps(runtime_feature_summary(config,variant),
                   sort_keys=True,separators=(",",":")))
         _terminal("[oscar] MODEL_SELECTION " + json.dumps(config["model_resolution"],
@@ -1459,7 +1461,8 @@ def main(argv=None) -> int:
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
         config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia,
-                                disable_c16_task_prefilter=args.disable_c16_task_prefilter)
+                                disable_c16_task_prefilter=args.disable_c16_task_prefilter,
+                                disable_c16_early_pv=args.disable_c16_early_pv)
         from .device_config import validate_placement
         validate_placement(config)
         diagnostic = diagnose_guard_enabled(config)

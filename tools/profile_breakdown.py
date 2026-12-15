@@ -112,9 +112,13 @@ def _active_rows(node, rows):
     # the cost of those empty actors into the useful Q1 latency distribution.
     if node.get('op') != 'attention_cv_official_decode_q1_out':
         return rows
+    # At Q1/GQA6 only AIV0 has active softmax rows. AIV1 still loads,
+    # dequantizes and publishes its half of the same KV tile.
+    work = ('qk', 'pv', 'softmax_compute', 'softmax_math', 'publish_kv', 'unpack_k', 'unpack_v',
+            'precise_load', 'precise_window', 'precise_current')
     return [row for row in rows if isinstance(row.get('phase_counts'), dict)
             and any(type(row['phase_counts'].get(k)) is int and row['phase_counts'][k] > 0
-                    for k in ('qk', 'pv', 'softmax_compute'))]
+                    for k in work)]
 
 
 def _wait_samples(node, rows):

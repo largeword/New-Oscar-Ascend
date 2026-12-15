@@ -108,6 +108,17 @@ def test_invalid_wait_counter_is_not_zero_and_support_has_no_wait_report(tmp_pat
     assert 'WAIT_BREAKDOWN' not in '\n'.join(lines(result))
 
 
+@pytest.mark.parametrize('phase', ['unpack_k', 'publish_kv', 'softmax_math', 'precise_window', 'precise_current'])
+def test_q1_second_vector_lane_can_publish_kv_without_softmax(tmp_path, phase):
+    worker = _actor(7, engine=2, active=False)
+    worker['phase_counts'][phase] = worker['phase_ticks'][phase] = 1
+    worker['other_ticks'] -= 1
+    result = _load(tmp_path, [_actor(engine=2, active=False), worker], op=Q1)
+    summary = _wait(result, 'AIV1')
+    assert (summary['samples'], summary['active_samples']) == (2, 1)
+    assert summary['cross_wait_total']['p50_ticks'] == 7
+
+
 def test_empty_q1_samples_do_not_dilute_useful_work(tmp_path):
     empty = _actor(total=2, active=False)
     result = _load(tmp_path, [empty], op=Q1)

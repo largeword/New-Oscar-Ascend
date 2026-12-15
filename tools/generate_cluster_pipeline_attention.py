@@ -167,6 +167,28 @@ def task_prefilter(source: str) -> str:
   __aicore__ void LoadTask(int64_t id) {''')
 
 
+def early_pv(source: str) -> str:
+    """C16 only. Reuse exactly the 16 P tokens already published per tile."""
+    start, end = function_bounds(source, 'CubeCluster')
+    body = replace(source[start:end], '    int32_t buffer=0;',
+                   '    const bool earlyPv=(g.optimizationMask&32)!=0;\n    int32_t buffer=0;')
+    body = replace(body, """      for(int32_t slot=0;slot<4;++slot)CrossCoreWaitFlag(kClusterP0+slot);
+      // All sixteen P/alpha states are now published. K's last MTE1 read
+      // is protected by the explicit B1 ownership fence inside LoadResidentB.""",
+                   """      // QK4..15 consumed P0..11. Each P signal also covers that member's
+      // alpha-scaled acc spill. Only P12..15 remain outstanding.
+      if(!earlyPv) {
+        for(int32_t slot=0;slot<4;++slot)CrossCoreWaitFlag(kClusterP0+slot);
+      }
+      // K and V were published together. LoadResidentB drains K's L0 readers
+      // before reusing B1. PV0..11 can overlap the last four softmaxes.""")
+    body = replace(body, """        SelectClusterSlots(buffer,member);
+        MatmulResidentB(ProbabilityOffset""", """        if(earlyPv && member>=12)CrossCoreWaitFlag(kClusterP0+member-12);
+        SelectClusterSlots(buffer,member);
+        MatmulResidentB(ProbabilityOffset""")
+    return source[:start] + body + source[end:]
+
+
 def candidate(size: int, *, resident=False) -> str:
     if resident and size != 4:
         raise ValueError('C16 already has its own resident B schedule')
@@ -189,7 +211,10 @@ def candidate(size: int, *, resident=False) -> str:
 // (1) First-pass history task scan. (2) No restoration of the full KV history.
 // (3) Read four device headers at most, keep ownership, status and math intact.
 // (4) Dedicated 128 B per AIV, no additional GM or host synchronization.
-""" + task_prefilter(source)
+// D.4 Early PV (archive #145/#154/#172): (1) bounded history FIA,
+// (2) no whole-history dequant, (3) preserve per-member FP32 atomic order,
+// (4) hide at most four final P waits per KV256 without new buffers or flags.
+""" + early_pv(task_prefilter(source))
     if resident:
         source = resident_b(source)
     return HEADER + source
@@ -198,7 +223,7 @@ def candidate(size: int, *, resident=False) -> str:
 def binding() -> str:
     source = perf_binding().replace('official_perf_cluster', 'official_pipeline_cluster')
     source = replace(source, 'optimizationMask<=15,"optimization_mask must be in [0,15]"',
-                     'optimizationMask<=(ClusterSize==16?31:15),'
+                     'optimizationMask<=(ClusterSize==16?63:15),'
                      '"optimization_mask outside supported range for cluster size ",ClusterSize')
     source = replace(source, 'int64_t optimizationMask) {', 'int64_t optimizationMask,bool lazyAccInit) {')
     source = replace(source, 'static_cast<uint32_t>(optimizationMask));',

@@ -66,7 +66,39 @@ def test_arithmetic_guards_and_independent_path_unchanged(size, resident):
 @pytest.mark.parametrize('size', [4, 16])
 def test_lazy_variant_cube_protocol_is_identical(size):
     for name in ('CubeTask', 'CubeCluster', 'Matmul', 'MatmulAtomic'):
-        assert method(candidate(size), name) == method(control(size), name)
+        old = method(control(size), name)
+        new = method(candidate(size), name)
+        if name == "CubeCluster" and size == 16:
+            # Account for both sites explicitly, then compare the entire
+            # baseline method including all the original ownership fences.
+            compact = lambda text: re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", text))
+            new, old = compact(new), compact(old)
+            flag = "constboolearlyPv=(g.optimizationMask&32)!=0;"
+            group = "for(int32_tslot=0;slot<4;++slot)CrossCoreWaitFlag(kClusterP0+slot);"
+            off = "if(!earlyPv){" + group + "}"
+            on = "if(earlyPv&&member>=12)CrossCoreWaitFlag(kClusterP0+member-12);"
+            assert all(new.count(statement) == 1 for statement in (flag, off, on))
+            assert new.index(off) < new.index("LoadResidentB(vOffset)") < new.index(on)
+            assert on + "SelectClusterSlots(buffer,member);MatmulResidentB(ProbabilityOffset" in new
+            new = new.replace(flag, "").replace(off, group).replace(on, "")
+        assert new == old
+
+
+def test_c16_p_ready_tokens_and_accumulator_ownership():
+    source = candidate(16)
+    cube = method(source, "CubeCluster")
+    vector = method(source, "VectorCluster")
+    assert "if(member>=4)CrossCoreWaitFlag(kClusterP0+member%4)" in cube
+    assert vector.index("SpillState(member);", vector.index("Softmax(")) < vector.index(
+        "CrossCoreSetFlag<2,PIPE_MTE3>(kClusterP0+member%4)")
+    assert cube.index("ProbabilityOffset(") < cube.index("CrossCoreSetFlag<2,PIPE_FIX>(kClusterRoundDone)")
+    assert vector.index("CrossCoreWaitFlag(kClusterRoundDone)") < vector.rindex("RestoreState(member)")
+    # Each PV must read the member's own probability and accumulate into
+    # that member's FP32 state, independent of the four shared flag slots.
+    assert "ProbabilityOffset(member*kQueryRows*D),accStateOffset+member*kQueryRows*D" in cube
+    assert cube.count("CrossCoreWaitFlag(kClusterP0+") == 3
+    assert vector.count("CrossCoreSetFlag<2,PIPE_MTE3>(kClusterP0+") == 1
+    assert vector.index("LoadClusterKv(first)") < vector.index("CrossCoreSetFlag<2,PIPE_MTE3>(kClusterKvReady)")
 
 
 def test_resident_variant_preserves_cross_core_order_and_bounds():
@@ -91,4 +123,4 @@ def test_uniform_abi_has_exactly_three_variants():
     assert len(kernels) == 3
     binding = next(text for path, text in generated.items() if path.name == 'official_pipeline_attention_bindings.cpp')
     assert binding.count('bool lazy_acc_init) -> ()') == 3
-    assert 'optimizationMask>=0 && optimizationMask<=(ClusterSize==16?31:15)' in binding
+    assert 'optimizationMask>=0 && optimizationMask<=(ClusterSize==16?63:15)' in binding

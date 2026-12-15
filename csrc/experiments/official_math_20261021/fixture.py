@@ -78,16 +78,17 @@ def make_decode(folder, family, fault=False):
     (folder / "store_tokens.txt").write_text(str(total) + "\n")
 
 
-def make_cluster(folder, family, fault=False, empty_history=False):
+def make_cluster(folder, family, fault=False, empty_history=False, *,
+                 context=96, clusters=1, corrupt_position=80, cores=2):
     from tools import probe_history_reuse as reuse
     from tools.aligned_fixture import make_fixture
     folder.mkdir(parents=True, exist_ok=False)
-    active = 85 if family == "c4" else 337
+    active = (4 if family == "c4" else 16) * 21 * clusters + 1
     hk = 2 if family == "c4" else 1
     recent = 256 if empty_history else 16
-    shape = reuse.Shape("official_" + family, (active,), (96,), 256, hk, 1, True,
+    shape = reuse.Shape("official_" + family, (active,), (context,), 256, hk, 1, True,
                         recent_tokens=recent, padded_tokens=active + 1,
-                        corrupt_metadata=fault, corrupt_position=80)
+                        corrupt_metadata=fault, corrupt_position=corrupt_position)
     fixture = make_fixture(torch, shape)
     data = fixture["cpu"]
     rk, rv = fixture["rotation_k"], data["rv"]
@@ -97,21 +98,22 @@ def make_cluster(folder, family, fault=False, empty_history=False):
     valid = data["tags"] >= 0
     for name, matrix in (("wk", rk), ("wv", rv)):
         data[name][valid] = rotate_bf16(data[name][valid], matrix)
-    fixture.update(cache_format=CACHE_FORMAT, cached_quant_ends=[max(64, 97 - recent)])
+    fixture.update(cache_format=CACHE_FORMAT, cached_quant_ends=[max(64, context + 1 - recent)])
     positions = torch.full((active + 1,), -1, dtype=torch.int64)
-    positions[:active] = torch.arange(96, 96 + active)
-    checks = [((qb * hk + hk - 1) * 3, 1, 3) for qb in range(0, active, 21)] if fault else []
+    positions[:active] = torch.arange(context, context + active)
+    lane = (corrupt_position - 64) % 32 // 16
+    checks = [((qb * hk + hk - 1) * 3, lane, 3) for qb in range(0, active, 21)] if fault else []
     data["expected_positions"] = positions
     data["required_status_checks"] = torch.tensor(checks, dtype=torch.int64).reshape(-1, 3)
     torch.save(fixture, folder / "fixture.pt")
     for name, value in data.items():
         dump(folder / (name + ".bin"), value)
     dump(folder / "raw_striped.bin", data["raw"])
-    dims = (active + 1, 6 * hk, hk, 256, 96, 64, recent, 3, reuse.BLOCK_TOKENS,
-            fixture["blocks"], reuse.PREFIX, fixture["stride"], 2, 1, 1, data["table"].shape[1])
+    dims = (active + 1, 6 * hk, hk, 256, context, 64, recent, 3, reuse.BLOCK_TOKENS,
+            fixture["blocks"], reuse.PREFIX, fixture["stride"], cores, 1, 1, data["table"].shape[1])
     (folder / "shape.txt").write_text(" ".join(map(str, dims)) + "\n")
     (folder / "case_flags.txt").write_text(str(int(fault)) + "\n")
-    (folder / "cluster_flags.txt").write_text(f"0 {hk} {80 if fault else -1} -1\n")
+    (folder / "cluster_flags.txt").write_text(f"0 {hk * clusters} {corrupt_position if fault else -1} -1\n")
 
 
 def golden(folder, output, mode):
