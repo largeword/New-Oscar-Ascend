@@ -40,7 +40,8 @@ def validate_schemas(generation):
 
 def source_hashes():
     hashes={"csrc/"+k:v for k,v in file_fingerprint(ROOT/'csrc').items()}
-    for name in ('oscar_ascend/internal_breakdown_schema.py','tools/build_internal_breakdown.py'):
+    for name in ('oscar_ascend/internal_breakdown_schema.py','tools/build_internal_breakdown.py',
+                 'tools/generate_internal_v4.py'):
         hashes[name]=digest(ROOT/name)
     return hashes
 
@@ -106,7 +107,7 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=None,timeout=1
             return old
     attempt=cache/('attempt-'+uuid.uuid4().hex);generated=attempt/'generated';cmake=attempt/'cmake'
     attempt.mkdir(parents=True)
-    _phase('internal-generate',[sys.executable,str(SOURCE/'generate.py'),'--output-dir',str(generated)],**common)
+    _phase('internal-generate',[sys.executable,'-m','tools.generate_internal_v4','--output-dir',str(generated)],**common)
     generation=json.loads((generated/'generation.json').read_text())
     if generation['schema_id'] != SCHEMA_ID:
         raise ValueError('diagnostic generator and counter schema differ')

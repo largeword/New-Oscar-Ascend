@@ -1,8 +1,10 @@
 """Versioned diagnostic counters; raw ticks are never CPU performance evidence."""
 V1_SCHEMA_ID = "oscar_internal_cycles_v1"
 V2_SCHEMA_ID = "oscar_internal_cycles_v2"
-PREVIOUS_SCHEMA_ID = V2_SCHEMA_ID
-SCHEMA_ID = "oscar_internal_cycles_v3"
+V3_SCHEMA_ID = "oscar_internal_cycles_v3"
+PREVIOUS_SCHEMA_ID = V3_SCHEMA_ID
+SCHEMA_ID = "oscar_internal_cycles_v4"
+C16_OP = "attention_cv_official_pipeline_cluster16_out"
 CLOCK_HZ = 50_000_000
 CLOCK_SOURCE = "csrc/experiments/c16_timer_20261019/clock_contract.json"
 MAX_SAMPLES = 8
@@ -40,6 +42,59 @@ WAIT_PHASES = tuple(name for name in CV_PHASES if name.startswith("wait_"))
 assert len(PHASES) == len(CV_PHASES) == (RECORD_WORDS - HEADER_WORDS) // 2
 
 
+# v4 header[21] identifies the pipeline C16 layout. No other kernel reuses
+# these counters. The two engines never share a physical record.
+def _c16_slots(**aliases):
+    names = tuple(aliases.get(key, key) for key in CV_PHASES)
+    assert aliases.keys() <= set(CV_PHASES) and len(set(names)) == len(CV_PHASES)
+    return names
+
+
+C16_AIC_PHASES = _c16_slots(
+    wait_task_kv_current="wait_task_kv_current_first", wait_p_member="wait_task_kv_current_next",
+    wait_task_p="wait_task_p_other", wait_task_consumed="wait_task_consumed_other",
+    wait_history_p="wait_task_p_current", wait_history_score="wait_task_consumed_current",
+)
+C16_AIV_PHASES = _c16_slots(
+    precise_current="current_prepare", normalize="current_dma", merge_reduce="current_cast_fp32",
+    wait_history_score="current_finite", wait_history_p="current_cast_bf16",
+    wait_history_pv="current_publish",
+)
+
+
+def current_kv_blocks(row):
+    """Return the current KV256 count for this actor, including a partial tile."""
+    counts = row.get("phase_counts")
+    engine = row.get("engine")
+
+    def count(name):
+        value = counts.get(name) if isinstance(counts, dict) else None
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid current KV counter {name}")
+        return value
+
+    if engine in (0, "AIC"):
+        first = count("wait_task_kv_current_first")
+        blocks = first + count("wait_task_kv_current_next")
+        if ((blocks and not first) or count("wait_task_p_current") != blocks
+                or count("wait_task_consumed_current") != blocks):
+            raise ValueError("unbalanced current KV waits")
+        return blocks
+    if engine not in (1, 2, "AIV0", "AIV1"):
+        raise ValueError("unknown current KV engine")
+    # Each lane handles 8 subtiles x (K,V). Even empty tails publish zeros.
+    calls = count("current_prepare")
+    loads = count("current_dma")
+    empty, rows = row.get("current_empty"), row.get("current_rows")
+    if (type(empty) is not int or type(rows) is not int or empty < 0
+            or calls % 16 or count("current_cast_bf16") != calls or count("current_publish") != calls
+            or count("current_cast_fp32") != loads or count("current_finite") != loads
+            or loads + empty > calls or not loads <= rows <= 16 * loads
+            or any(value % 2 for value in (loads, empty, rows))):
+        raise ValueError("inconsistent current KV subtiles or rows")
+    return calls // 16
+
+
 def bank_words(samples=MAX_SAMPLES):
     if type(samples) is not int or not 1 <= samples <= MAX_SAMPLES:
         raise ValueError("samples must be in [1,8]")
@@ -47,7 +102,7 @@ def bank_words(samples=MAX_SAMPLES):
     return ACTORS * (STATE_WORDS + MAX_SAMPLES * RECORD_WORDS)
 
 
-def decode_bank(raw, samples, epoch, *, expected_mixed=None):
+def decode_bank(raw, samples, epoch, *, expected_mixed=None, expected_c16=None):
     if len(raw) != bank_words(samples):
         raise ValueError("diagnostic counter bank size mismatch")
     records, issues = [], []
@@ -65,25 +120,40 @@ def decode_bank(raw, samples, epoch, *, expected_mixed=None):
             row = raw[start:start + RECORD_WORDS]
             magic, version, identity, engine, core, lane, total, summed, flags, ready = row[:10]
             names = {1: V1_PHASES, 2: V2_PHASES}.get(version, CV_PHASES if row[20] == 1 else PHASES)
+            c16 = version == 4 and row[21] == 1
+            if c16:
+                names = C16_AIC_PHASES if engine == 0 else C16_AIV_PHASES
             phases = row[HEADER_WORDS:HEADER_WORDS + 2 * len(names):2]
             calls = row[HEADER_WORDS + 1:HEADER_WORDS + 2 * len(names):2]
             identity_ok = (row[20] == 1 and 0 <= core < 32 and engine in (0,1,2)
                            and actor == core*3+engine and lane == (-1 if engine==0 else engine-1)) or (
                            row[20] == 0 and 0 <= core < ACTORS and actor == core and engine==1 and lane==0)
-            valid = (magic == 0x4f534349 and version in (1, 2, 3) and identity == actor and identity_ok
-                     and (expected_mixed is None or (version == 3 and row[20] == int(expected_mixed)))
+            valid = (magic == 0x4f534349 and version in (1, 2, 3, 4) and identity == actor and identity_ok
+                     and (expected_mixed is None or (version >= 3 and row[20] == int(expected_mixed)))
+                     and (expected_c16 is None or (version == 4 and c16 == expected_c16))
+                     and (version != 4 or (row[21] in (0, 1) and (not c16 or row[20] == 1)
+                          and ((c16 and engine != 0) or row[22] == row[23] == 0)))
                      and ready == 1 and flags == 0 and row[11] == 0
                      and total > 0 and 0 < sum(phases) == summed <= total
                      and row[13] - row[12] == total and row[14] == epoch
                      and row[15] > 0 and row[16] >= 0 and row[17] == samples
                      and row[18] == len(names) and row[19] == RECORD_WORDS
                      and all(v >= 0 for v in phases + calls))
-            if not valid:
-                issues.append(f"actor {actor} sample {sample}: invalid accounting/header")
-            records.append(dict(actor=actor, sample=sample, core=core, engine=engine,
+            record = dict(actor=actor, sample=sample, core=core, engine=engine,
                 node_id=row[15], batch=row[16], total_ticks=total, other_ticks=total-summed,
                 begin_ticks=row[12], end_ticks=row[13], valid=valid,
-                phase_ticks=dict(zip(names, phases)), phase_counts=dict(zip(names, calls))))
+                phase_ticks=dict(zip(names, phases)), phase_counts=dict(zip(names, calls)))
+            if not valid:
+                issues.append(f"actor {actor} sample {sample}: invalid accounting/header")
+            if c16:
+                if engine != 0:
+                    record.update(current_empty=row[22], current_rows=row[23])
+                try:
+                    current_kv_blocks(record)
+                except ValueError as exc:
+                    record["valid"] = False
+                    issues.append(f"actor {actor} sample {sample}: {exc}")
+            records.append(record)
     return dict(actors=records, counters_valid=bool(records) and not issues, issues=issues,
                 coverage="observed" if records else "not_observed",
                 sample_semantics="first bounded invocations independently per actor; not complete kernel executions")

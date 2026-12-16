@@ -14,7 +14,7 @@ import re
 import threading
 import time
 
-from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,
+from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,C16_OP,
                                        bank_words,decode_bank)
 
 _observer=None
@@ -188,7 +188,8 @@ class Observer:
         rows=[];banks=[]
         for (name,mode),bank in self.banks.items():
             decoded=decode_bank(bank.cpu().tolist(), self.samples, self.epoch,
-                                expected_mixed=name.startswith("attention_cv_"))
+                                expected_mixed=name.startswith("attention_cv_"),
+                                expected_c16=name == C16_OP)
             by_node={}
             for actor in decoded['actors']:
                 node=self.nodes.get(actor['node_id'])

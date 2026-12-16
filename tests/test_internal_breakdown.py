@@ -11,6 +11,7 @@ import pytest
 from oscar_ascend import internal_breakdown as internal, plugin
 from oscar_ascend.internal_breakdown_schema import (
     ACTORS, HEADER_WORDS, MAX_SAMPLES, PHASES, RECORD_WORDS,
+    C16_AIC_PHASES, C16_AIV_PHASES, SCHEMA_ID, current_kv_blocks,
     STATE_WORDS, V1_PHASES, V2_PHASES, CV_PHASES, WAIT_PHASES, bank_words, decode_bank,
 )
 
@@ -61,6 +62,97 @@ def test_v1_never_reports_new_phases_and_v2_counts_are_separate():
     old = decode_bank(raw, 8, 3)
     assert old["counters_valid"]
     assert "header_read" not in old["actors"][0]["phase_counts"]
+
+
+def c16_bank(actor):
+    raw = raw_bank(actor)
+    start = actor * (STATE_WORDS + MAX_SAMPLES * RECORD_WORDS) + STATE_WORDS
+    raw[start + 1] = 4
+    raw[start + 21] = 1
+    if actor % 3 == 0:
+        names = C16_AIC_PHASES
+        counts = dict(wait_task_kv_current_first=1, wait_task_kv_current_next=1,
+                      wait_task_p_current=2, wait_task_consumed_current=2)
+    else:
+        names = C16_AIV_PHASES
+        counts = dict(current_prepare=32, current_dma=18, current_cast_fp32=18,
+                      current_finite=18, current_cast_bf16=32, current_publish=32)
+        raw[start + 22:start + 24] = [14, 258]
+    for name, count in counts.items():
+        raw[start + HEADER_WORDS + 2 * names.index(name) + 1] = count
+    return raw, start
+
+
+@pytest.mark.parametrize("actor", [0, 1, 2, 93, 94, 95])
+def test_v4_c16_header_layout_and_actor_stride(actor):
+    raw, start = c16_bank(actor)
+    decoded = decode_bank(raw, 8, 3, expected_mixed=True, expected_c16=True)
+    assert decoded["counters_valid"], decoded["issues"]
+    row, = decoded["actors"]
+    assert current_kv_blocks(row) == 2
+    assert ("current_rows" in row) == bool(actor % 3)
+    assert not decode_bank(raw, 8, 3, expected_c16=False)["counters_valid"]
+    raw[start + 21] = 0
+    assert not decode_bank(raw, 8, 3, expected_c16=True)["counters_valid"]
+    assert not decode_bank(raw_bank(actor), 8, 3, expected_c16=True)["counters_valid"]
+
+
+@pytest.mark.parametrize("actor,slot,value", [
+    (0, 22, 1), (0, 23, 8), (1, 21, 2), (1, 22, 15), (2, 23, 290),
+    (0, "wait_task_kv_current_first", 0), (0, "wait_task_consumed_current", 1),
+    (1, "current_finite", 16), (2, "current_publish", 31), (2, "current_cast_bf16", 33),
+])
+def test_v4_c16_rejects_inconsistent_header_and_counts(actor, slot, value):
+    raw, start = c16_bank(actor)
+    if isinstance(slot, str):
+        names = C16_AIC_PHASES if actor == 0 else C16_AIV_PHASES
+        slot = HEADER_WORDS + 2 * names.index(slot) + 1
+    raw[start + slot] = value
+    result = decode_bank(raw, 8, 3, expected_c16=True)
+    assert not result["counters_valid"] and result["issues"]
+    assert not result["actors"][0]["valid"]
+
+
+def test_v4_c16_generated_scopes_and_slot_map(tmp_path, generated):
+    from tools import generate_internal_v4 as v4
+    manifest = v4.generate(tmp_path)
+    assert manifest["schema_id"] == SCHEMA_ID
+    old, old_dir = generated
+    assert manifest["operators"] == old["operators"]
+    for op, src in manifest["operator_sources"].items():
+        assert src["source_sha256"] == old["operator_sources"][op]["source_sha256"]
+    header = Path(manifest["timer_header"]).read_text()
+    assert "0x4f534349,4,actor" in header
+    fields = header.split("enum Phase {")[1].split(",kPhases")[0].replace("\n", "").split(",")
+    fields = [name.strip() for name in fields]
+    aliases = dict(re.findall(r"(\w+)=(\w+)", header.split("enum CvPhase {")[1].split("struct Recorder")[0]))
+    for names in (C16_AIC_PHASES, C16_AIV_PHASES):
+        for index, name in enumerate(names):
+            if "current" not in name:
+                continue
+            symbol = "".join(word.capitalize() for word in name.split("_"))
+            while symbol in aliases:
+                symbol = aliases[symbol]
+            assert fields[index] == symbol
+    for source in manifest["sources"]:
+        path = Path(source["generated"])
+        text = path.read_text()
+        original = (old_dir / path.name).read_text().replace(
+            str(v4.v3.HERE / "timer.h"), manifest["timer_header"])
+        if path.name != v4.C16:
+            assert text == original
+            continue
+        assert text.count("op.timer.pipelineC16=true;") == text.count("op.timer.Start(") > 0
+        assert "start==kvbegin?oscar_internal::WaitTaskKvCurrentFirst" in text
+        assert "kind==2?oscar_internal::CurrentPublish" in text
+        assert "kind==2?oscar_internal::CurrentCastBf16" in text
+        stages = ["++timer.currentEmpty", "timer.currentRows+=rows", "Scope diagDma(",
+                  "DataCopyPad(batch,cv[off]", "diagDma.Stop()", "Scope diagCast(",
+                  "diagCast.Stop()", "Scope diagFinite(", "FiniteRows256(check,dst"]
+        positions = [text.index(key) for key in stages]
+        assert positions == sorted(positions)
+        with pytest.raises(ValueError, match="anchor changed"):
+            v4._instrument_current(original.replace("if(rows==0)return;", "if(!rows)return;"))
 
 
 @pytest.mark.parametrize('offset,value',[(0,0),(2,2),(3,8),(4,100),(5,3),(6,0),(7,81),(8,1),
@@ -299,7 +391,10 @@ def test_flush_sidecar_per_node_identity_and_report_join(tmp_path):
                  'generation':{'operator_sources':{'op':{'source':'kernel.cpp','source_sha256':'a'*64}}}}
     class Bank:
         def cpu(self):return self
-        def tolist(self):return raw_bank(mixed=False)
+        def tolist(self):
+            raw = raw_bank(mixed=False)
+            raw[STATE_WORDS + 1] = 4
+            return raw
     value.banks={('op','graph'):Bank()}
     result=internal.Observer.flush(value)
     assert result['nodes'][0]['site_id']=='node-1'

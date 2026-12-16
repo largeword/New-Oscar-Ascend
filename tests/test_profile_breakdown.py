@@ -66,7 +66,7 @@ def test_real_backend_flush_schema_is_consumed_without_device(tmp_path):
     from oscar_ascend.internal_breakdown_schema import bank_words, STATE_WORDS, HEADER_WORDS, PHASES, RECORD_WORDS
     raw=[0]*bank_words(1);raw[0:2]=[1,1]
     start=STATE_WORDS
-    raw[start:start+10]=[0x4f534349,3,0,0,0,-1,10,8,0,1]
+    raw[start:start+10]=[0x4f534349,4,0,0,0,-1,10,8,0,1]
     raw[start+12:start+21]=[20,30,1,3,2,1,len(PHASES),RECORD_WORDS,1]
     raw[start+HEADER_WORDS]=8;raw[start+HEADER_WORDS+1]=1
     observer=Observer.__new__(Observer)

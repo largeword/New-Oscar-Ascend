@@ -1,10 +1,11 @@
-"""Host-only v3 report checks with independent actor samples."""
+"""Host-only v3/v4 report checks with independent actor samples."""
 import json
 
 import pytest
 
 from oscar_ascend.internal_breakdown_schema import (
-    CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID, V1_SCHEMA_ID, V2_SCHEMA_ID, WAIT_PHASES,
+    C16_AIC_PHASES, C16_AIV_PHASES, CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID,
+    V1_SCHEMA_ID, V2_SCHEMA_ID, V3_SCHEMA_ID, WAIT_PHASES,
 )
 from tools.profile_breakdown import evidence, lines
 
@@ -45,7 +46,7 @@ def test_wait_distribution_pairs_ticks_and_counts_within_actor(tmp_path):
     # is .4, distinct from the ratio of median ticks to median total.
     actors = [_actor(80, 0, 100), _actor(0, 80, 200), _actor(10, 10, 100),
               _actor(5, 0, 100, engine=1)]
-    result = _load(tmp_path, actors)
+    result = _load(tmp_path, actors, schema=V3_SCHEMA_ID)
     summary = _wait(result)
     assert summary['samples'] == 3
     assert summary['cross_wait_total'] == dict(
@@ -57,24 +58,28 @@ def test_wait_distribution_pairs_ticks_and_counts_within_actor(tmp_path):
     node, = result['nodes']
     assert node['wait_breakdown']['AIC']['phases'][WAIT_PHASES[-1]]['p90_ticks'] == 0
     assert node['actors'] == actors
+    assert summary['kv_phases']['publish_kv'] is None
     assert 'cross_wait_total' not in node['actors'][0]['phase_ticks']
     assert 'C16_SCAN AIC {' in '\n'.join(lines(result))
+    assert _current(result)['status'] == 'unavailable'
 
 
 def test_precise_and_cast_counters_remain_outside_wait_total(tmp_path):
     actor = _actor(20, 0, engine=1)
     actor['phase_ticks'].update(precise_window=10, precise_current=15, bf16_history_kv=30,
-                                bf16_probability=5, bf16_cast=8)
+                                bf16_probability=5, bf16_cast=8, publish_kv=4)
     actor['phase_counts'].update(precise_window=1, precise_current=1, bf16_history_kv=4,
-                                 bf16_probability=1, bf16_cast=2)
+                                 bf16_probability=1, bf16_cast=2, publish_kv=3)
     actor['other_ticks'] = actor['total_ticks'] - sum(actor['phase_ticks'].values())
-    summary = _wait(_load(tmp_path, [actor]), 'AIV0')
+    summary = _wait(_load(tmp_path, [actor], schema=V3_SCHEMA_ID), 'AIV0')
     assert summary['cross_wait_total']['p50_ticks'] == 20
     assert summary['kv_phases']['precise_window']['p50_us'] == .2
     assert summary['kv_phases']['precise_current']['p50_us'] == .3
     assert summary['kv_phases']['bf16_history_kv']['p90_calls'] == 4
     assert summary['kv_phases']['bf16_probability']['p90_share'] == .05
     assert summary['kv_phases']['bf16_cast']['p90_ticks'] == 8
+    assert summary['kv_phases']['publish_kv']['p50_ticks'] == 4
+    assert summary['kv_phases']['publish_kv']['p90_calls'] == 3
 
 
 @pytest.mark.parametrize('schema', [V1_SCHEMA_ID, V2_SCHEMA_ID])
@@ -102,7 +107,7 @@ def test_unverified_clock_exposes_raw_ticks_only(tmp_path, op):
 def test_invalid_wait_counter_is_not_zero_and_support_has_no_wait_report(tmp_path):
     actor = _actor()
     del actor['phase_counts'][WAIT_PHASES[0]]
-    assert _wait(_load(tmp_path, [actor]))['status'] == 'unavailable'
+    assert _wait(_load(tmp_path, [actor], schema=V3_SCHEMA_ID))['status'] == 'unavailable'
     result = _load(tmp_path, [actor], op='store_aligned_int2_out')
     assert 'wait_breakdown' not in result['nodes'][0]
     assert 'WAIT_BREAKDOWN' not in '\n'.join(lines(result))
@@ -130,3 +135,126 @@ def test_empty_q1_samples_do_not_dilute_useful_work(tmp_path):
     assert summary['cross_wait_total']['p50_ticks'] == 80
     assert _wait(result, 'AIV0')['cross_wait_total']['p50_ticks'] == 50
     assert len(result['nodes'][0]['actors']) == 3
+
+
+def _current(result, engine='AIC'):
+    prefix = f'    CURRENT_KV_BREAKDOWN {engine} '
+    line, = [line for line in lines(result, actor=engine) if line.startswith(prefix)]
+    return json.loads(line[len(prefix):])
+
+
+def _v4(engine, blocks=1, *, empty=0, skipped=0, sample=0):
+    counts = dict.fromkeys(C16_AIC_PHASES if engine == 0 else C16_AIV_PHASES, 0)
+    row = dict(core=0, node_id=1, sample=sample, engine=engine, batch=4, total_ticks=1000,
+               begin_ticks=1000, end_ticks=2000, phase_counts=counts)
+    if engine == 0:
+        counts.update(wait_task_kv_current_first=int(blocks > 0),
+                      wait_task_kv_current_next=max(0, blocks-1),
+                      wait_task_p_current=blocks, wait_task_consumed_current=blocks,
+                      wait_task_p_other=2, wait_task_consumed_other=3)
+    else:
+        attempts = blocks * 16
+        valid = attempts - empty - skipped
+        counts.update(current_prepare=attempts, current_dma=valid, current_cast_fp32=valid,
+                      current_finite=valid, current_cast_bf16=attempts, current_publish=attempts,
+                      bf16_cast=2, publish_kv=4, wait_round_done=1)
+        row.update(current_empty=empty, current_rows=valid*16)
+    return dict(row, phase_ticks=counts.copy(), other_ticks=1000-sum(counts.values()))
+
+
+def test_current_wait_and_load_totals_keep_legacy_call_semantics(tmp_path):
+    actors = [_v4(0, 2), _v4(1, 2, empty=10, skipped=2), _v4(2, 2, empty=12)]
+    result = _load(tmp_path, actors)
+    node, = result['nodes']
+    assert node['actors'] == actors
+    current = _current(result)
+    assert current['matched_samples'] == 1 and current['unmatched_samples'] == 0
+    assert current['blocks']['p50'] == 2
+    first = current['phases']['wait_task_kv_current_first']
+    assert first['p50_calls'] == first['p90_ticks'] == 1
+    waits = _wait(result)
+    assert waits['phases']['wait_task_kv_current']['p50_ticks'] == 2
+    assert waits['phases']['wait_task_p']['p50_calls'] == 4
+    assert waits['phases']['wait_task_consumed']['p50_calls'] == 5
+    assert waits['cross_wait_total']['p50_calls'] == 11
+    lane = _current(result, 'AIV0')
+    assert [lane[k]['p50'] for k in ('loaded', 'empty', 'skipped', 'rows')] == [20, 10, 2, 320]
+    assert lane['phases']['current_dma']['p50_us_per_block'] == .2
+    assert lane['phases']['current_dma']['p50_us_per_call'] == .02
+    assert lane['phases']['current_cast_fp32']['p50_ticks_per_row'] == .0625
+    assert lane['phases']['current_finite']['p90_us_per_row'] == .00125
+    assert 'p50_ticks_per_row' not in lane['phases']['current_publish']
+    assert lane['phases']['current_publish']['p90_ticks_per_block'] == 16
+    assert lane['phases']['current_finite']['p50_share'] == .02
+    assert _current(result, 'AIV1')['skipped']['p50'] == 0
+    waits = _wait(result, 'AIV0')
+    assert waits['cross_wait_total']['p50_ticks'] == 1
+    assert waits['kv_phases']['precise_current']['p50_ticks'] == 32+3*20
+    assert waits['kv_phases']['precise_current']['p50_calls'] == 32
+    assert waits['kv_phases']['bf16_cast']['p50_calls'] == 34
+    assert waits['kv_phases']['publish_kv']['p50_calls'] == 36
+    assert waits['kv_phases']['publish_kv']['p90_ticks'] == 36
+    assert actors[1]['phase_ticks']['publish_kv'] == 4
+
+
+def test_current_normalizes_before_quantiles_and_excludes_zero_block_samples(tmp_path):
+    actors = [_v4(0, n, sample=i) for i, n in enumerate((0, 1, 2, 4))]
+    for actor, value in zip(actors[1:], (50, 100, 40)):
+        actor['phase_ticks']['wait_task_kv_current_first'] = value
+        actor['other_ticks'] -= value - 1
+    result = _load(tmp_path, actors, clock_source='unknown')
+    summary = _current(result)
+    assert (summary['samples'], summary['active_samples']) == (4, 3)
+    assert summary['first_only_samples'] == 1
+    assert summary['unmatched_samples'] == 4
+    first = summary['phases']['wait_task_kv_current_first']
+    assert first['p50_ticks'] == 50 and first['p50_ticks_per_block'] == 50
+    assert summary['phases']['wait_task_kv_current_next']['p50_ticks_per_call'] == 1
+    assert 'p50_us' not in first and 'p90_us_per_block' not in first
+    assert _current(_load(tmp_path, [actors[0]]))['status'] == 'not_observed'
+    empty = _current(_load(tmp_path, [_v4(2, empty=16)]), 'AIV1')
+    assert empty['status'] == 'observed' and empty['loaded']['p50'] == 0
+    assert 'p50_ticks_per_row' not in empty['phases']['current_dma']
+    assert 'p50_ticks_per_call' not in empty['phases']['current_dma']
+    assert empty['phases']['current_publish']['p50_calls'] == 16
+
+
+@pytest.mark.parametrize('change', ['ambiguous', 'sample', 'core', 'node_id', 'batch', 'disjoint',
+                                    'no_intervals', 'missing_end'])
+def test_current_does_not_join_incomplete_or_ambiguous_samples(tmp_path, change):
+    actors = [_v4(0), _v4(1, 2), _v4(2)]
+    if change == 'ambiguous':
+        actors.append(_v4(1))
+    elif change == 'disjoint':
+        actors[1].update(begin_ticks=2000, end_ticks=3000)
+    elif change == 'no_intervals':
+        for actor in actors:
+            del actor['begin_ticks'], actor['end_ticks']
+    elif change == 'missing_end':
+        del actors[1]['end_ticks']
+    else:
+        actors[1][change] += 1
+    result = _load(tmp_path, actors)
+    assert _current(result)['matched_samples'] == 0
+    assert _current(result, 'AIV0')['blocks']['p90'] > 1
+
+
+@pytest.mark.parametrize('error', ['mismatch', 'missing', 'load', 'publish', 'token', 'empty'])
+def test_invalid_current_samples_are_never_reported_as_zero(tmp_path, error):
+    actor = _v4(1)
+    if error == 'mismatch':
+        actor = _v4(1, 2)
+    elif error == 'missing':
+        del actor['phase_counts']['current_finite']
+    elif error == 'load':
+        actor['phase_counts']['current_dma'] = 14
+    elif error == 'publish':
+        actor['phase_counts']['current_publish'] = 17
+    elif error == 'token':
+        actor['current_rows'] = 257
+    else:
+        del actor['current_empty']
+    result = _load(tmp_path, [_v4(0), actor, _v4(2)])
+    node, = result['nodes']
+    assert not node['counters_valid'] and node['issues']
+    assert 'CURRENT_KV_BREAKDOWN' not in '\n'.join(lines(result))
