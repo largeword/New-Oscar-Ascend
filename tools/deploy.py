@@ -13,7 +13,8 @@ import sys
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv
 from .model_config import add_model_arguments, apply_model_options
-from .serving_variants import ATTENTION_FLAGS, add_attention_options, variant_config
+from .serving_variants import (ATTENTION_FLAGS, add_attention_options, c16_disable_argv,
+                               c16_disable_kwargs, variant_config)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -112,8 +113,7 @@ def _bf16_plan(config_path: Path, log_dir: Path, config: dict):
         ("bf16-correctness-gates", [sys.executable, "-m", "tools.observe_serve",
             "--config", str(config_path), "--variant", "candidate", "--probe-only",
             "--attention-opts", attention_opts, "--current-fia", config["current_fia_mode"],
-            *([] if config.get("experimental_c16_task_prefilter") else ["--disable-c16-task-prefilter"]),
-            *([] if config.get("experimental_c16_early_pv") else ["--disable-c16-early-pv"]),
+            *c16_disable_argv(config),
             "--log-dir", str(log_dir / "bf16-correctness")]),
         ("service-probe", [sys.executable, "-m", "tools.service_probe", "--config", str(config_path),
             "--correctness-only", "--log-dir", str(log_dir / "service-probe"),
@@ -208,8 +208,7 @@ def main(argv=None) -> int:
         config = apply_model_options(config, args, require_model=require_model)
         config = variant_config(config, args.variant or (None if args.only else "candidate"),
                                 attention_opts=args.attention_opts, current_fia=args.current_fia,
-                                disable_c16_task_prefilter=args.disable_c16_task_prefilter,
-                                disable_c16_early_pv=args.disable_c16_early_pv)
+                                **c16_disable_kwargs(args))
         if args.plan and args.only not in {"environment", "runtime-readiness"}:
             from .device_config import validate_placement
             validate_placement(config)

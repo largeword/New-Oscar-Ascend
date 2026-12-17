@@ -1,4 +1,6 @@
 # Archive G7/G8/#145/#164/#180: isolated diagnostics, no production replacement.
+# D.4: exercise C16 current K/V only, retain bounded tiles, no full history restore,
+# and compare the diagnostic results to production bytes with identical options.
 cmake_minimum_required(VERSION 3.18)
 project(oscar_internal_breakdown LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
@@ -43,7 +45,7 @@ if(OSCAR_INTERNAL_CPU)
   string(REPLACE "#define CV_CALL" [=[
     const char* maskText=std::getenv("OSCAR_CPU_MASK");
     const int32_t diagnosticMask=maskText?std::stoi(maskText):15;
-    if(diagnosticMask!=15 && !((diagnosticMask==31 || diagnosticMask==47 || diagnosticMask==63) && mode=="c16"))
+    if(diagnosticMask<0 || diagnosticMask>(mode=="c16"?511:15) || (diagnosticMask&15)!=15)
       throw std::runtime_error("invalid diagnostic C16 comparison mask");
 #define CV_CALL]=] cv_probe "${cv_probe}")
   string(REPLACE "#undef CV_CALL" [=[#undef CV_CALL

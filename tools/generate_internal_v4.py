@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 from csrc.experiments.internal_breakdown import generate as v3
-from oscar_ascend.internal_breakdown_schema import SCHEMA_ID, V3_SCHEMA_ID
+from oscar_ascend.internal_breakdown_schema import C16_CURRENT_LAYOUT, SCHEMA_ID, V3_SCHEMA_ID
 
 C16 = "attention_cv_official_pipeline_cluster16.cpp"
 
@@ -27,16 +27,21 @@ def _timer():
     aliases = """
 // Only pipeline C16 (header[21]) uses these otherwise idle actor slots.
 constexpr int WaitTaskKvCurrentFirst=WaitTaskKvCurrent, WaitTaskKvCurrentNext=WaitPMember,
-              WaitTaskPCurrent=WaitHistoryP, WaitTaskConsumedCurrent=WaitHistoryScore;
+              WaitTaskPCurrent=WaitHistoryP, WaitTaskConsumedCurrent=WaitHistoryScore,
+              WaitTaskVCurrent=WaitHistoryPv;
 constexpr int CurrentPrepare=PreciseCurrent, CurrentDma=Normalize, CurrentCastFp32=MergeReduce,
               CurrentFinite=WaitHistoryScore, CurrentCastBf16=WaitHistoryP, CurrentPublish=WaitHistoryPv;
+// Count-only slots are idle in their respective engine. No extra drain.
+constexpr int CubeDirectBlocks=WaitTaskScore, CubePipelineBlocks=WaitTaskPv,
+              VectorDirectBlocks=WaitTaskKvHistory, VectorPipelineBlocks=WaitTaskKvWindow,
+              CurrentZeroSkip=WaitTaskKvCurrent;
 """
     text = _replace(text, "struct Recorder {", aliases + """struct Recorder {
  bool pipelineC16=false;
  int64_t currentEmpty=0,currentRows=0;""")
     text = _replace(text, "0x4f534349,3,actor", "0x4f534349,4,actor")
     return _replace(text, "mixedActor?1:0,0,0,0};",
-                    "mixedActor?1:0,pipelineC16?1:0,currentEmpty,currentRows};")
+                    "mixedActor?1:0,pipelineC16?%d:0,currentEmpty,currentRows};" % C16_CURRENT_LAYOUT)
 
 
 def _instrument_current(text):
@@ -48,7 +53,16 @@ def _instrument_current(text):
             body = _replace(body, old, new)
         text = text[:a] + body + text[b:]
 
+    direct = "const bool direct=DirectCurrent(start);"
+    for name, engine in (("CubeTask", "Cube"), ("VectorTask", "Vector")):
+        edit(name, [(direct, direct + f"""
+      if(timer.enabled) {{
+        if(direct)++timer.counts[oscar_internal::{engine}DirectBlocks];
+        if(pipeline)++timer.counts[oscar_internal::{engine}PipelineBlocks];
+      }}""")])
     edit("CubeTask", [
+        ("oscar_internal::WaitTaskKvCurrent,oscar_internal::None);CrossCoreWaitFlag(kCurrentValueReady);",
+         "oscar_internal::WaitTaskVCurrent,oscar_internal::None);CrossCoreWaitFlag(kCurrentValueReady);"),
         ("oscar_internal::WaitTaskKvCurrent,",
          "(start==kvbegin?oscar_internal::WaitTaskKvCurrentFirst:oscar_internal::WaitTaskKvCurrentNext),"),
         ("oscar_internal::WaitTaskP,", "kind==2?oscar_internal::WaitTaskPCurrent:oscar_internal::WaitTaskP,"),
@@ -58,6 +72,7 @@ def _instrument_current(text):
 
     # v3's outer scope subtracts all children. Empty and invalid rows return
     # before DMA but still contribute one prepare and one zero publication.
+    # Direct blocks still load and validate every row but skip PublishKv.
     dma = "if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);"
     cast = "Cast(dst,batch,RoundMode::CAST_NONE,kElements);"
     finite = "if(!oscar_official_finite::FiniteRows256(check,dst,finiteWork,rows))error=2;"
@@ -66,6 +81,7 @@ def _instrument_current(text):
         ("if(rows==0)return;", "if(rows==0){if(timer.enabled)++timer.currentEmpty;return;}"),
         (dma, """if(timer.enabled) {
         timer.currentRows+=rows;
+        if(skipZero)++timer.counts[oscar_internal::CurrentZeroSkip];
         // Complete the zero-fill before starting the load clock.
         Fence<HardEvent::V_S>();
       }

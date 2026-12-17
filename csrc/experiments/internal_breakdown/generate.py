@@ -140,6 +140,7 @@ CV_SCOPES = {
     "PublishHistoryKv": ("oscar_internal::PublishKv", "Store"),
     "PublishKv": ("oscar_internal::PublishKv", "Store"),
     "LoadResidentB": ("oscar_internal::B1Load", "Load"),
+    "LoadCurrentB": ("oscar_internal::B1Load", "Load"),
     "Matmul": ("transposeB?oscar_internal::Qk:oscar_internal::Pv", "Fix"),
     "MatmulResidentB": ("transposeB?oscar_internal::Qk:oscar_internal::Pv", "Fix"),
     "MatmulAtomic": ("oscar_internal::Pv", "Fix"),
@@ -187,6 +188,10 @@ def split_cv_calls(text, filename):
         casts["PipelinePublishKv"] = "Bf16HistoryKv"
     else:
         c16 = filename.endswith("cluster16.cpp")
+        if filename == "attention_cv_official_pipeline_cluster16.cpp":
+            # v3 groups K and V readiness. The v4 clone splits these sites.
+            waits["CubeTask"][2] = ("pipeline?kCurrentConsumed:kVectorReady", "WaitTaskConsumed")
+            waits["CubeTask"].insert(1, ("kCurrentValueReady", "WaitTaskKvCurrent"))
         p_waits = ([("kClusterP0+member%4", "WaitPReuse"), ("kClusterP0+slot", "WaitPTail")]
                    if c16 else [("kClusterP0+slot", "WaitPMember")])
         if c16 and "const bool earlyPv=" in text:

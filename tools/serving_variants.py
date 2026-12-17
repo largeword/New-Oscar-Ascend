@@ -15,6 +15,9 @@ FEATURE_FLAGS = {
     "c4_resident_kv": "experimental_c4_resident_kv",
     "c16_task_prefilter": "experimental_c16_task_prefilter",
     "c16_early_pv": "experimental_c16_early_pv",
+    "c16_current_zero_skip": "experimental_c16_current_zero_skip",
+    "c16_current_pipeline": "experimental_c16_current_pipeline",
+    "c16_current_direct": "experimental_c16_current_direct",
     "cluster_lazy_acc_init": "experimental_cluster_lazy_acc_init",
     "cluster_resident_stats": "experimental_cluster_resident_stats",
     "cluster_cached_softmax_tiling": "experimental_cluster_cached_softmax_tiling",
@@ -93,11 +96,30 @@ def _restore_owned_scheduler(selected):
         else:selected["history_token_capacity"]=saved["history_token_capacity"]
 
 
+C16_SWITCHES = {
+    "c16_task_prefilter": "disable C16 task prefiltering without changing --attention-opts",
+    "c16_early_pv": "wait for all C16 probabilities before loading V",
+    "c16_current_zero_skip": "clear C16 current K/V buffers even for fully overwritten subtiles",
+    "c16_current_pipeline": "serialize C16 current K/V preparation and consumption",
+    "c16_current_direct": "stage complete C16 current K/V tiles through the workspace",
+}
+
+
+def c16_disable_kwargs(args):
+    """Preserve the same C16 selections across direct and probe launchers."""
+    return {f"disable_{feature}": getattr(args, f"disable_{feature}", False) for feature in C16_SWITCHES}
+
+
+def c16_disable_argv(config):
+    """Reconstruct the candidate switches when the probe reapplies its preset."""
+    return ["--disable-" + feature.replace("_", "-") for feature in C16_SWITCHES
+            if not config.get(FEATURE_FLAGS[feature])]
+
+
 def add_attention_options(parser, *, qualification=False):
-    parser.add_argument("--disable-c16-task-prefilter", action="store_true",
-                        help="candidate only: disable C16 task prefiltering without changing --attention-opts")
-    parser.add_argument("--disable-c16-early-pv", action="store_true",
-                        help="candidate only: wait for all C16 probabilities before loading V")
+    for feature, description in C16_SWITCHES.items():
+        parser.add_argument("--disable-" + feature.replace("_", "-"), action="store_true",
+                            help="candidate only: " + description)
     parser.add_argument("--attention-opts", metavar="2,3,4|none",
                         help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
     group = parser.add_mutually_exclusive_group() if qualification else parser
@@ -110,7 +132,8 @@ def add_attention_options(parser, *, qualification=False):
 
 def variant_config(config: dict, variant: str | None, *, attention_opts: str | None = None,
                    current_fia: str | None = None, disable_c16_task_prefilter: bool = False,
-                   disable_c16_early_pv: bool = False) -> dict:
+                   disable_c16_early_pv: bool = False, disable_c16_current_zero_skip: bool = False,
+                   disable_c16_current_pipeline: bool = False, disable_c16_current_direct: bool = False) -> dict:
     if not isinstance(config, dict):
         raise ValueError("target config must be an object")
     if variant not in {None, "baseline", "candidate", "native"}:
@@ -169,7 +192,10 @@ def variant_config(config: dict, variant: str | None, *, attention_opts: str | N
             # and observation. Baseline/native clear every experimental flag.
             selected[flag] = variant == "candidate"
     for feature, disabled in (("c16_task_prefilter", disable_c16_task_prefilter),
-                              ("c16_early_pv", disable_c16_early_pv)):
+                              ("c16_early_pv", disable_c16_early_pv),
+                              ("c16_current_zero_skip", disable_c16_current_zero_skip),
+                              ("c16_current_pipeline", disable_c16_current_pipeline),
+                              ("c16_current_direct", disable_c16_current_direct)):
         if type(disabled) is not bool:
             raise ValueError(f"disable_{feature} must be an explicit boolean")
         if disabled:

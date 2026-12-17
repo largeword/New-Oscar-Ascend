@@ -79,12 +79,12 @@ def make_decode(folder, family, fault=False):
 
 
 def make_cluster(folder, family, fault=False, empty_history=False, *,
-                 context=96, clusters=1, corrupt_position=80, cores=2):
+                 context=96, clusters=1, corrupt_position=80, cores=2, kv_heads=None):
     from tools import probe_history_reuse as reuse
     from tools.aligned_fixture import make_fixture
     folder.mkdir(parents=True, exist_ok=False)
     active = (4 if family == "c4" else 16) * 21 * clusters + 1
-    hk = 2 if family == "c4" else 1
+    hk = kv_heads if kv_heads is not None else (2 if family == "c4" else 1)
     recent = 256 if empty_history else 16
     shape = reuse.Shape("official_" + family, (active,), (context,), 256, hk, 1, True,
                         recent_tokens=recent, padded_tokens=active + 1,

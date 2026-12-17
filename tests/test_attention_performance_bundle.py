@@ -12,7 +12,7 @@ import re
 import pytest
 
 from oscar_ascend.ops.cv_dispatch import (
-    CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PERF_CV_OPS,
+    CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PERF_CV_OPS, C16_PIPELINE_FLAGS,
     CLUSTER_FINITE_CV_OPS, CLUSTER_CV_OPS, cluster_optimization_mask,
 )
 from oscar_ascend.runtime import AscendRuntimeProvider
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize('bundle', COMBINATIONS)
 def test_all64_actual_forward_and_shared_startup_selection(bundle):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order as forward
-    config = variant_config({**variant_config({}, 'candidate', disable_c16_task_prefilter=True, disable_c16_early_pv=True),
+    config = variant_config({**variant_config({}, 'candidate'), **dict.fromkeys(C16_PIPELINE_FLAGS, False),
                              'experimental_c4_resident_kv':False, 'experimental_cluster_lazy_acc_init':False, **bundle}, None)
     mask = sum(bit for flag,bit in CLUSTER_PERF_FLAGS.items() if bundle[flag])
     assert cluster_optimization_mask(config) == mask

@@ -12,7 +12,7 @@ import sys
 from .deploy import plan as deploy_plan
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
-from .serving_variants import (add_attention_options, c16_optimization_logs, variant_config,
+from .serving_variants import (add_attention_options, c16_disable_kwargs, c16_optimization_logs, variant_config,
                                variant_features, runtime_feature_summary)
 from .model_config import add_model_arguments, apply_model_options
 
@@ -68,8 +68,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
             config["diagnose_guard"] = True
         config = variant_config(config, "native" if native else args.variant,
                                 current_fia=selected_fia, attention_opts=args.attention_opts,
-                                disable_c16_task_prefilter=args.disable_c16_task_prefilter,
-                                disable_c16_early_pv=args.disable_c16_early_pv)
+                                **c16_disable_kwargs(args))
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.

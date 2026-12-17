@@ -31,7 +31,19 @@ def test_arithmetic_guards_and_independent_path_unchanged(size, resident):
     for name in ('Softmax', 'Unpack', 'LoadQueries', 'LoadQueriesBatched', 'PublishRows',
                  'PublishRowsBatched', 'PublishStatus', 'VectorTask', 'LoadClusterKv',
                  'SpillState', 'RestoreState', 'IsClusterMember', 'LoadTask'):
-        assert method(new, name) == method(old, name), name
+        before, after = method(old, name), method(new, name)
+        if name == "VectorTask" and size == 16:
+            # P1 moves current K/V preparation only. Compare the actual
+            # accumulator update, normalization and status publication.
+            first = "      // P is fully consumed"
+            assert after[:after.index("    const bool pipeline")] == before[:before.index("    for(int64_t start")]
+            after = after[after.index(first):]
+            before = before[before.index(first):]
+            ack = "      CrossCoreSetFlag<2,PIPE_MTE2>"
+            assert after[:after.index("      // A separate acknowledgement")] == before[:before.index(ack)]
+            assert after[after.index("    Fence<HardEvent::V_S>();"):] == before[before.index("    Fence<HardEvent::V_S>();"):]
+            continue
+        assert after == before, name
     process = method(new, 'Process')
     if size == 16:
         # Reverse only the new first-pass header read and zero-count fast path.
@@ -68,6 +80,20 @@ def test_lazy_variant_cube_protocol_is_identical(size):
     for name in ('CubeTask', 'CubeCluster', 'Matmul', 'MatmulAtomic'):
         old = method(control(size), name)
         new = method(candidate(size), name)
+        if name == "CubeTask" and size == 16:
+            # Compare the legacy staged paths after discarding current-only branches.
+            def compact(s):
+                return re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", s))
+            old, new = compact(old), compact(new)
+            for path in ("constboolpipeline=kind==2&&(g.optimizationMask&128)!=0;",
+                         "constbooldirect=DirectCurrent(start);",
+                         "if(pipeline)SelectClusterSlots(static_cast<int32_t>(((start-kvbegin)/kKvRows)&1),0);",
+                         "if(direct){LoadCurrentB(start,false);MatmulResidentB(qOffset,scoreOffset,rows,kKvRows,D);}else",
+                         "if(pipeline&&!direct)CrossCoreWaitFlag(kCurrentValueReady);",
+                         "if(direct)LoadCurrentB(start,true);else",
+                         "pipeline?kCurrentConsumed:", "if(pipeline)SelectClusterSlots(0,0);"):
+                assert new.count(path) == 1
+                new = new.replace(path, "")
         if name == "CubeCluster" and size == 16:
             # Account for both sites explicitly, then compare the entire
             # baseline method including all the original ownership fences.
@@ -123,4 +149,47 @@ def test_uniform_abi_has_exactly_three_variants():
     assert len(kernels) == 3
     binding = next(text for path, text in generated.items() if path.name == 'official_pipeline_attention_bindings.cpp')
     assert binding.count('bool lazy_acc_init) -> ()') == 3
-    assert 'optimizationMask>=0 && optimizationMask<=(ClusterSize==16?63:15)' in binding
+    assert 'optimizationMask>=0 && optimizationMask<=(ClusterSize==16?511:15)' in binding
+
+
+def test_current_tile_preserves_validation_padding_and_b1_stride():
+    source = candidate(16)
+    current = method(source, "DirectCurrent")
+    assert "kind!=2" in current and "kvend-start<kKvRows" in current
+    assert "g.hk>65535/D" in current and "start-context<=g.tokens-requestBegin-kKvRows" in current
+    load = method(source, "LoadCurrentB")
+    assert "(token*g.hk+kvhead)*D" in load
+    assert "srcDValue=static_cast<uint16_t>(g.hk*D)" in load
+    assert load.index("MTE1_MTE2") < load.index("cv[off]") < load.index("ck[off]") < load.index("MTE2_MTE1")
+    precise = method(source, "LoadPrecise")
+    assert "kind==2 && (g.optimizationMask&64) && rows==kHalfKv" in precise
+    assert "token>=0 && token<=g.tokens-kHalfKv" in precise
+    assert precise.index("if(!skipZero) {Duplicate(dst") < precise.index("if(rows==0)return;")
+    assert precise.index("if(!skipZero)Duplicate(batch") < precise.index("Fence<HardEvent::V_MTE2>")
+    dma = "      Fence<HardEvent::V_MTE2>();"
+    original = method(control(16), "LoadPrecise")
+    assert precise[precise.index(dma):] == original[original.index(dma):]
+    assert method(source, "PublishKv") == method(control(16), "PublishKv")
+    prepare = method(source, "PrepareCurrent")
+    assert prepare.index("LoadPrecise(") < prepare.index("if(!direct)PublishKv(")
+
+
+def test_current_pipeline_ownership():
+    source = candidate(16)
+    vector = method(source, "VectorTask")
+    cube = method(source, "CubeTask")
+    for task in (cube, vector):
+        assert task.count("const bool direct=DirectCurrent(start);") == 1
+        assert task.count("pipeline?kCurrentConsumed:kVectorReady") == 1
+        assert task.count("if(pipeline)SelectClusterSlots(0,0);") == 1
+    # Both lanes publish V before waiting for scores. The alternate K must
+    # finish reading scratch before the PV DMA overwrites it.
+    cursor = 0
+    for token in ("PrepareCurrent(start,false,direct)", "PIPE_MTE3>(kVectorReady)",
+                  "PrepareCurrent(start,true,direct)", "if(!direct)CrossCoreSetFlag<2,PIPE_MTE3>(kCurrentValueReady)",
+                  "CrossCoreWaitFlag(kCubeReady)", "Softmax(", "PIPE_MTE3>(kVectorReady)",
+                  "kvend-start>kKvRows", "MTE3_V", "SelectClusterSlots(", "PrepareCurrent(start+kKvRows",
+                  "V_MTE2", "CrossCoreWaitFlag(kCubeReady)", "DataCopy(result,work[pvOffset",
+                  "Add(target,target,result", "V_MTE2", "pipeline?kCurrentConsumed:kVectorReady"):
+        cursor = vector.index(token, cursor) + len(token)
+    assert cube.index("PIPE_FIX>(kCubeReady)") < cube.index("kCurrentValueReady") < cube.index("LoadResidentB(vOffset)")

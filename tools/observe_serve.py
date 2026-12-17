@@ -23,7 +23,7 @@ from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_f
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
-from .serving_variants import (add_attention_options, c16_optimization_logs, variant_config,
+from .serving_variants import (add_attention_options, c16_disable_kwargs, c16_optimization_logs, variant_config,
                                variant_features, runtime_feature_summary)
 from .model_config import add_model_arguments, apply_model_options
 
@@ -1209,8 +1209,7 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["diagnose_guard"] = True
         config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None),
                                 current_fia=getattr(model_options, "current_fia", None),
-                                disable_c16_task_prefilter=getattr(model_options, "disable_c16_task_prefilter", False),
-                                disable_c16_early_pv=getattr(model_options, "disable_c16_early_pv", False))
+                                **c16_disable_kwargs(model_options))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
             status.update(measurement='operator_correctness_probe' if probe_only else 'service_correctness_and_passive_counters',
@@ -1461,8 +1460,7 @@ def main(argv=None) -> int:
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
         config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia,
-                                disable_c16_task_prefilter=args.disable_c16_task_prefilter,
-                                disable_c16_early_pv=args.disable_c16_early_pv)
+                                **c16_disable_kwargs(args))
         from .device_config import validate_placement
         validate_placement(config)
         diagnostic = diagnose_guard_enabled(config)

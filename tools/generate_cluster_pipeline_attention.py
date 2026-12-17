@@ -189,6 +189,125 @@ def early_pv(source: str) -> str:
     return source[:start] + body + source[end:]
 
 
+def current_kv(source: str) -> str:
+    """C16 ordinary tasks only. Keep both engines on the same tile predicate."""
+    source = replace(source, 'constexpr uint16_t kVectorReady=8, kCubeReady=9;',
+                     '''constexpr uint16_t kVectorReady=8, kCubeReady=9;
+constexpr uint16_t kCurrentValueReady=14, kCurrentConsumed=15;''')
+    helpers = """  __aicore__ bool DirectCurrent(int64_t start) {
+    // ND2NZ srcDValue is a uint16_t count of elements, including all heads.
+    // Never borrow the next request's rows to complete the last KV tile.
+    if(kind!=2 || !(g.optimizationMask&256) || kvend-start<kKvRows ||
+        g.hk<=0 || g.hk>65535/D || start<context)return false;
+    return start-context<=g.tokens-requestBegin-kKvRows;
+  }
+  __aicore__ void LoadCurrentB(int64_t start,bool value) {
+    // The rotated current K/V are immutable [token,head,D] BF16. AIV still
+    // checks every live row. Only the redundant BF16 workspace copy goes away.
+    static_assert(D==256 && kKvRows==D,"current B1 tile must fit residentB");
+    const int64_t token=requestBegin+(start-context);
+    const int64_t off=(token*g.hk+kvhead)*D;
+    Fence<HardEvent::MTE1_MTE2>();
+    auto local=residentB.Get<bfloat16_t>();
+    Nd2NzParams copy;
+    copy.ndNum=1;copy.nValue=kKvRows;copy.dValue=D;
+    copy.srcNdMatrixStride=0;copy.srcDValue=static_cast<uint16_t>(g.hk*D);
+    copy.dstNzC0Stride=D;copy.dstNzNStride=1;copy.dstNzMatrixStride=0;
+    if(value)DataCopy(local,cv[off],copy);else DataCopy(local,ck[off],copy);
+    Fence<HardEvent::MTE2_MTE1>();
+  }
+  __aicore__ void PrepareCurrent(int64_t start,bool value,bool direct) {
+    for(int32_t subtile=0;subtile<kKvSubtiles;++subtile) {
+      LoadPrecise(start+subtile*(2*kHalfKv),value);
+      if(!direct)PublishKv(value,subtile);
+    }
+  }
+"""
+    source = replace(source, '  __aicore__ void CubeTask() {',
+                     helpers + '  __aicore__ void CubeTask() {')
+    start, end = function_bounds(source, 'LoadPrecise')
+    precise = replace(source[start:end], '''    Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();
+    if(kind==2) {
+      const int32_t rows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
+      if(rows==0)return;
+      const int64_t token=requestBegin+start+lane*kHalfKv-context;''',
+                      '''    const int32_t rows=static_cast<int32_t>(Max64(0,Min64(kHalfKv,kvend-start-lane*kHalfKv)));
+    const int64_t token=kind==2?requestBegin+(start-context)+lane*kHalfKv:0;
+    // Only a valid full DMA and Cast overwrite BOTH staging areas completely.
+    const bool skipZero=kind==2 && (g.optimizationMask&64) && rows==kHalfKv &&
+        token>=0 && token<=g.tokens-kHalfKv;
+    if(!skipZero) {Duplicate(dst,0.0F,kElements);PipeBarrier<PIPE_V>();}
+    if(kind==2) {
+      if(rows==0)return;''')
+    precise = replace(precise, 'Duplicate(batch.ReinterpretCast<uint16_t>(),',
+                      'if(!skipZero)Duplicate(batch.ReinterpretCast<uint16_t>(),')
+    source = source[:start] + precise + source[end:]
+    loop = '    for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {'
+    pipeline = '    const bool pipeline=kind==2 && (g.optimizationMask&128)!=0;\n'
+    tile = loop + '''
+      const bool direct=DirectCurrent(start);
+      if(pipeline)SelectClusterSlots(static_cast<int32_t>(((start-kvbegin)/kKvRows)&1),0);'''
+    start, end = function_bounds(source, 'CubeTask')
+    cube = replace(source[start:end], loop, pipeline + tile)
+    cube = replace(cube, '''      Matmul(qOffset,kOffset,scoreOffset,rows,kKvRows,D);
+      CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
+      LoadResidentB(vOffset);''',
+                   '''      if(direct) {
+        LoadCurrentB(start,false);
+        MatmulResidentB(qOffset,scoreOffset,rows,kKvRows,D);
+      } else Matmul(qOffset,kOffset,scoreOffset,rows,kKvRows,D);
+      CrossCoreSetFlag<2,PIPE_FIX>(kCubeReady);
+      // V can still be in flight after QK. Direct B1 reads have no GM producer.
+      if(pipeline && !direct)CrossCoreWaitFlag(kCurrentValueReady);
+      if(direct)LoadCurrentB(start,true);else LoadResidentB(vOffset);''')
+    cube = replace(cube, '''      CrossCoreWaitFlag(kVectorReady);
+    }
+    // Keep final''', '''      CrossCoreWaitFlag(pipeline?kCurrentConsumed:kVectorReady);
+    }
+    if(pipeline)SelectClusterSlots(0,0);
+    // Keep final''')
+    source = source[:start] + cube + source[end:]
+    start, end = function_bounds(source, 'VectorTask')
+    vector = replace(source[start:end], loop, pipeline + tile)
+    vector = replace(vector, '''      // Four bounded 32-token subtiles fill one 128-token K/V work unit.
+      // Packed history is read once per subtile and reused for K and V;
+      // all incomplete tail slots are published as zero before Cube QK.
+      if(kind==0) {''', '''      // The ordinary and history-cluster passes never share live slots.
+      // K(i>0) was prepared after P(i-1), before consuming PV(i-1).
+      if(pipeline) {
+        if(start==kvbegin)PrepareCurrent(start,false,direct);
+      } else if(kind==0) {''')
+    vector = replace(vector, '''          LoadPrecise(subStart,false);PublishKv(false,subtile);
+          LoadPrecise(subStart,true);PublishKv(true,subtile);''',
+                     '''          LoadPrecise(subStart,false);if(!direct)PublishKv(false,subtile);
+          LoadPrecise(subStart,true);if(!direct)PublishKv(true,subtile);''')
+    vector = replace(vector, '''      CrossCoreWaitFlag(kCubeReady);
+      for(int32_t block''', '''      if(pipeline) {
+        PrepareCurrent(start,true,direct);
+        if(!direct)CrossCoreSetFlag<2,PIPE_MTE3>(kCurrentValueReady);
+      }
+      CrossCoreWaitFlag(kCubeReady);
+      for(int32_t block''')
+    vector = replace(vector, '''      CrossCoreWaitFlag(kCubeReady);
+      // P is fully''', '''      if(pipeline && kvend-start>kKvRows) {
+        // P used naturalBuf. Finish publishing it before any Vector zero fill.
+        Fence<HardEvent::MTE3_V>();
+        SelectClusterSlots(static_cast<int32_t>(((start-kvbegin)/kKvRows+1)&1),0);
+        PrepareCurrent(start+kKvRows,false,DirectCurrent(start+kKvRows));
+        // The PV DMA reuses dequantBuf even if no K publication was needed.
+        Fence<HardEvent::V_MTE2>();
+      }
+      CrossCoreWaitFlag(kCubeReady);
+      // P is fully''')
+    vector = replace(vector, '''      CrossCoreSetFlag<2,PIPE_MTE2>(kVectorReady);
+    }''', '''      // A separate acknowledgement prevents the next K-ready token on
+      // MTE3 from racing the PV read completion on MTE2.
+      CrossCoreSetFlag<2,PIPE_MTE2>(pipeline?kCurrentConsumed:kVectorReady);
+    }
+    if(pipeline)SelectClusterSlots(0,0);''')
+    return source[:start] + vector + source[end:]
+
+
 def candidate(size: int, *, resident=False) -> str:
     if resident and size != 4:
         raise ValueError('C16 already has its own resident B schedule')
@@ -214,7 +333,11 @@ def candidate(size: int, *, resident=False) -> str:
 // D.4 Early PV (archive #145/#154/#172): (1) bounded history FIA,
 // (2) no whole-history dequant, (3) preserve per-member FP32 atomic order,
 // (4) hide at most four final P waits per KV256 without new buffers or flags.
-""" + early_pv(task_prefilter(source))
+// D.4 current KV (#145/#164/#172): (1) current operands for fused FIA,
+// (2) no historical expansion, (3) reuse GM slots with separate V/consume
+// handshakes and retain finite checks, (4) avoid up to 256 KiB GM writes
+// per full KV256/head. No extra UB, L1 or GM. Device savings unmeasured.
+""" + current_kv(early_pv(task_prefilter(source)))
     if resident:
         source = resident_b(source)
     return HEADER + source
@@ -223,7 +346,7 @@ def candidate(size: int, *, resident=False) -> str:
 def binding() -> str:
     source = perf_binding().replace('official_perf_cluster', 'official_pipeline_cluster')
     source = replace(source, 'optimizationMask<=15,"optimization_mask must be in [0,15]"',
-                     'optimizationMask<=(ClusterSize==16?63:15),'
+                     'optimizationMask<=(ClusterSize==16?511:15),'
                      '"optimization_mask outside supported range for cluster size ",ClusterSize')
     source = replace(source, 'int64_t optimizationMask) {', 'int64_t optimizationMask,bool lazyAccInit) {')
     source = replace(source, 'static_cast<uint32_t>(optimizationMask));',

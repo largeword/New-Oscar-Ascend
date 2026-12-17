@@ -5,7 +5,8 @@ from pathlib import Path
 from statistics import median
 
 from oscar_ascend.internal_breakdown_schema import (
-    C16_AIC_PHASES, C16_AIV_PHASES, C16_OP, CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID,
+    C16_AIC_PHASES, C16_AIV_PHASES, C16_CURRENT_AIC, C16_CURRENT_AIV,
+    C16_CURRENT_LAYOUT, C16_OP, CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID,
     V1_SCHEMA_ID, V2_SCHEMA_ID, V3_SCHEMA_ID, WAIT_PHASES, current_kv_blocks,
 )
 from tools.summarize_profile import _percentile
@@ -190,7 +191,10 @@ def _wait_samples(node, engine, rows):
     wait_groups = {}
     kv_groups = {key: (key,) for key in KV_PHASES}
     if node['schema_id'] == SCHEMA_ID and node.get('op') == C16_OP:
-        layout = C16_AIC_PHASES if engine == 'AIC' else C16_AIV_PHASES
+        if active[0].get('current_layout') == C16_CURRENT_LAYOUT:
+            layout = C16_CURRENT_AIC if engine == 'AIC' else C16_CURRENT_AIV
+        else:
+            layout = C16_AIC_PHASES if engine == 'AIC' else C16_AIV_PHASES
         waits = tuple(key for key in layout if key.startswith('wait_'))
         # Keep the v3 aggregates only in the report, never in phase_ticks.
         if engine == 'AIC':
@@ -238,6 +242,9 @@ def _matched_blocks(groups, sizes):
             continue
         if len({count for _, _, count in entries}) != 1:
             raise ValueError('matched C16 actors disagree on current KV block count')
+        for key in ('current_direct_blocks', 'current_pipeline_blocks'):
+            if len({r['phase_counts'].get(key) for _, r, _ in entries}) != 1:
+                raise ValueError('matched C16 actors disagree on ' + key)
         matched += 1
     return matched
 
@@ -245,9 +252,14 @@ def _matched_blocks(groups, sizes):
 def _current_kv_samples(node, groups):
     if node.get('schema_id') != SCHEMA_ID:
         return {e: dict(status='unavailable', reason='legacy counters') for e in groups}
+    layouts = [row.get('current_layout', 1) for rows in groups.values() for row in rows]
+    if any(layout != layouts[0] for layout in layouts):
+        raise ValueError('inconsistent C16 current KV layout')
+    extended = C16_CURRENT_LAYOUT in layouts
+    aic_keys = CURRENT_AIC + (('wait_task_v_current',) if extended else ())
     sizes = {}
     for engine, rows in groups.items():
-        keys = CURRENT_AIC if engine == 'AIC' else CURRENT_AIV
+        keys = aic_keys if engine == 'AIC' else CURRENT_AIV
         if not _measured(rows, keys):
             raise ValueError('missing or invalid current KV counters')
         sizes[engine] = [current_kv_blocks(row) for row in rows]
@@ -266,9 +278,15 @@ def _current_kv_samples(node, groups):
 
         metrics = {'blocks': blocks}
         counts = [row['phase_counts'] for row in active]
+        if extended:
+            metrics['direct_blocks'] = [c['current_direct_blocks'] for c in counts]
+            metrics['pipeline_blocks'] = [c['current_pipeline_blocks'] for c in counts]
+            metrics['staged_blocks'] = [n - d for n, d in zip(blocks, metrics['direct_blocks'])]
         if engine == 'AIC':
             summary['first_only_samples'] = sum(c['wait_task_kv_current_next'] == 0 for c in counts)
         else:
+            if extended:
+                metrics['zero_skip'] = [c['current_zero_skip'] for c in counts]
             # Out-of-range token errors skip DMA without taking the empty-row branch.
             metrics['loaded'] = [c['current_dma'] for c in counts]
             metrics['empty'] = [r['current_empty'] for r in active]
@@ -278,12 +296,20 @@ def _current_kv_samples(node, groups):
         for name, values in metrics.items():
             summary[name] = dict(p50=round(_percentile(values, .5), 3),
                                  p90=round(_percentile(values, .9), 3))
-        keys = CURRENT_AIC if engine == 'AIC' else CURRENT_AIV
+        keys = aic_keys if engine == 'AIC' else CURRENT_AIV
         summary.update(status='observed', phases={})
         for key in keys:
-            # Only these phases exclude empty lanes. Publication includes padded rows.
+            # Each live row is checked. Direct blocks bypass publication.
             loaded_rows = metrics['rows'] if key in ('current_dma', 'current_cast_fp32', 'current_finite') else None
             summary['phases'][key] = _describe(node, active, (key,), blocks=blocks, loaded_rows=loaded_rows)
+        # Keep separate from the non-overlapping phases. A faster K-ready
+        # signal can shift wait time to V-ready. Compare the sum per actor.
+        if engine == 'AIC':
+            kv_waits = CURRENT_AIC[:2] + (('wait_task_v_current',) if extended else ())
+            summary['kv_wait_total'] = _describe(node, active, kv_waits, blocks=blocks)
+        else:
+            summary['producer_total'] = _describe(node, active, CURRENT_AIV,
+                                                  count_keys=('current_prepare',), blocks=blocks)
     return result
 
 

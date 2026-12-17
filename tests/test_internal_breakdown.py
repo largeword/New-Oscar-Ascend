@@ -11,7 +11,8 @@ import pytest
 from oscar_ascend import internal_breakdown as internal, plugin
 from oscar_ascend.internal_breakdown_schema import (
     ACTORS, HEADER_WORDS, MAX_SAMPLES, PHASES, RECORD_WORDS,
-    C16_AIC_PHASES, C16_AIV_PHASES, SCHEMA_ID, current_kv_blocks,
+    C16_AIC_PHASES, C16_AIV_PHASES, C16_CURRENT_AIC, C16_CURRENT_AIV,
+    C16_CURRENT_LAYOUT, SCHEMA_ID, current_kv_blocks,
     STATE_WORDS, V1_PHASES, V2_PHASES, CV_PHASES, WAIT_PHASES, bank_words, decode_bank,
 )
 
@@ -113,6 +114,34 @@ def test_v4_c16_rejects_inconsistent_header_and_counts(actor, slot, value):
     assert not result["actors"][0]["valid"]
 
 
+@pytest.mark.parametrize("actor", [0, 1, 2])
+@pytest.mark.parametrize("mask", range(8))
+def test_extended_current_slots_preserve_mixed_tail_and_wait_balance(actor, mask):
+    raw, start = c16_bank(actor)
+    raw[start + 21] = C16_CURRENT_LAYOUT
+    names = C16_CURRENT_AIC if actor == 0 else C16_CURRENT_AIV
+    # One complete block and one short tail. Both lanes in this synthetic
+    # example load 16 full and 2 partial K/V subtiles (258 rows total).
+    direct = int(bool(mask & 4))
+    pipeline = 2 if mask & 2 else 0
+    counts = dict(current_pipeline_blocks=pipeline, current_direct_blocks=direct)
+    if actor == 0:
+        counts.update(wait_task_v_current=2-direct if pipeline else 0)
+    else:
+        counts.update(current_zero_skip=16 if mask & 1 else 0,
+                      current_cast_bf16=32-16*direct, current_publish=32-16*direct)
+    for name, count in counts.items():
+        raw[start + HEADER_WORDS + 2 * names.index(name) + 1] = count
+    decoded = decode_bank(raw, 8, 3, expected_mixed=True, expected_c16=True)
+    assert decoded["counters_valid"], decoded["issues"]
+    row, = decoded["actors"]
+    assert current_kv_blocks(row) == 2
+    assert counts.items() <= row["phase_counts"].items()
+    key = "wait_task_v_current" if actor == 0 else "current_zero_skip"
+    raw[start + HEADER_WORDS + 2 * names.index(key) + 1] += 1
+    assert not decode_bank(raw, 8, 3)["counters_valid"]
+
+
 def test_v4_c16_generated_scopes_and_slot_map(tmp_path, generated):
     from tools import generate_internal_v4 as v4
     manifest = v4.generate(tmp_path)
@@ -123,14 +152,17 @@ def test_v4_c16_generated_scopes_and_slot_map(tmp_path, generated):
         assert src["source_sha256"] == old["operator_sources"][op]["source_sha256"]
     header = Path(manifest["timer_header"]).read_text()
     assert "0x4f534349,4,actor" in header
+    assert f"pipelineC16?{C16_CURRENT_LAYOUT}:0" in header
     fields = header.split("enum Phase {")[1].split(",kPhases")[0].replace("\n", "").split(",")
     fields = [name.strip() for name in fields]
     aliases = dict(re.findall(r"(\w+)=(\w+)", header.split("enum CvPhase {")[1].split("struct Recorder")[0]))
-    for names in (C16_AIC_PHASES, C16_AIV_PHASES):
+    for names in (C16_CURRENT_AIC, C16_CURRENT_AIV):
         for index, name in enumerate(names):
             if "current" not in name:
                 continue
             symbol = "".join(word.capitalize() for word in name.split("_"))
+            if name.endswith("_blocks"):
+                symbol = symbol.replace("Current", "Cube" if names is C16_CURRENT_AIC else "Vector")
             while symbol in aliases:
                 symbol = aliases[symbol]
             assert fields[index] == symbol
@@ -146,6 +178,13 @@ def test_v4_c16_generated_scopes_and_slot_map(tmp_path, generated):
         assert "start==kvbegin?oscar_internal::WaitTaskKvCurrentFirst" in text
         assert "kind==2?oscar_internal::CurrentPublish" in text
         assert "kind==2?oscar_internal::CurrentCastBf16" in text
+        assert "oscar_internal::WaitTaskVCurrent,oscar_internal::None);CrossCoreWaitFlag(kCurrentValueReady)" in text
+        assert "if(skipZero)++timer.counts[oscar_internal::CurrentZeroSkip]" in text
+        for engine in ("Cube", "Vector"):
+            for pred in ("direct", "pipeline"):
+                assert text.count(f"if({pred})++timer.counts[oscar_internal::{engine}{pred.capitalize()}Blocks]") == 1
+        load = text.split("void LoadCurrentB(", 1)[1].split("}", 1)[0]
+        assert "oscar_internal::B1Load" in load
         stages = ["++timer.currentEmpty", "timer.currentRows+=rows", "Scope diagDma(",
                   "DataCopyPad(batch,cv[off]", "diagDma.Stop()", "Scope diagCast(",
                   "diagCast.Stop()", "Scope diagFinite(", "FiniteRows256(check,dst"]

@@ -47,9 +47,15 @@ CLUSTER_PIPELINE_CV_OPS = frozenset(CLUSTER_PIPELINE_CV_MAP.values()) | {C4_RESI
 C16_PIPELINE_CV_OP = CLUSTER_PIPELINE_CV_MAP["attention_cv_official_cluster16_out"]
 C16_TASK_PREFILTER = 16
 C16_EARLY_PV = 32
+C16_CURRENT_ZERO_SKIP = 64
+C16_CURRENT_PIPELINE = 128
+C16_CURRENT_DIRECT = 256
 C16_PIPELINE_FLAGS = {
     "experimental_c16_task_prefilter": C16_TASK_PREFILTER,
     "experimental_c16_early_pv": C16_EARLY_PV,
+    "experimental_c16_current_zero_skip": C16_CURRENT_ZERO_SKIP,
+    "experimental_c16_current_pipeline": C16_CURRENT_PIPELINE,
+    "experimental_c16_current_direct": C16_CURRENT_DIRECT,
 }
 CLUSTER_PIPELINE_FLAGS = ("experimental_c4_resident_kv", "experimental_cluster_lazy_acc_init",
                           *C16_PIPELINE_FLAGS)

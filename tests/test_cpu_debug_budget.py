@@ -71,7 +71,7 @@ def test_pressure_or_failed_driver_cancels_only_the_owned_process_group(monkeypa
 
 
 @pytest.mark.parametrize("case,gib", [("c16:0:two:serving", 36), ("c16:1:multi:fault:serving", 36),
-                                      ("q4:0:full", 12)])
+                                      ("c16:0:hk2:serving", 36), ("q4:0:full", 12)])
 def test_wave_requires_headroom_for_even_one_simulation(case, gib):
     estimate = gib * 1024**3
     for amount in (1024**2, estimate - 1):
@@ -82,7 +82,8 @@ def test_wave_requires_headroom_for_even_one_simulation(case, gib):
 
 
 def test_pair_rechecks_headroom_before_each_wave(tmp_path, monkeypatch):
-    remaining = iter([90, 50, 80])
+    # The control and eleven C16 ablation arms span eight waves.
+    remaining = iter([90, 50, 80, 50] * 2)
     widths = []
     monkeypatch.setattr(pair, "headroom", lambda: next(remaining) * 1024**3)
     monkeypatch.setattr(pair, "check_budget", lambda: None)
@@ -97,4 +98,4 @@ def test_pair_rechecks_headroom_before_each_wave(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pair, "ThreadPoolExecutor", tracked)
     pair.verify_cases(tmp_path, ["c16:1:multi:serving"], 31, {"cases": {}}, tmp_path / "report", workers=8)
-    assert widths == [2, 1, 2]
+    assert widths == [2, 1, 2, 1] * 2

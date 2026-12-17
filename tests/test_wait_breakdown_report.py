@@ -4,7 +4,8 @@ import json
 import pytest
 
 from oscar_ascend.internal_breakdown_schema import (
-    C16_AIC_PHASES, C16_AIV_PHASES, CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID,
+    C16_AIC_PHASES, C16_AIV_PHASES, C16_CURRENT_AIC, C16_CURRENT_AIV,
+    C16_CURRENT_LAYOUT, CLOCK_HZ, CLOCK_SOURCE, SCHEMA_ID,
     V1_SCHEMA_ID, V2_SCHEMA_ID, V3_SCHEMA_ID, WAIT_PHASES,
 )
 from tools.profile_breakdown import evidence, lines
@@ -162,6 +163,63 @@ def _v4(engine, blocks=1, *, empty=0, skipped=0, sample=0):
     return dict(row, phase_ticks=counts.copy(), other_ticks=1000-sum(counts.values()))
 
 
+def _extended(engine, direct=1):
+    row = _v4(engine, blocks=2)
+    row["current_layout"] = C16_CURRENT_LAYOUT
+    names = C16_CURRENT_AIC if not engine else C16_CURRENT_AIV
+    counts = {key: row["phase_counts"].get(key, 0) for key in names}
+    if not engine:
+        counts["wait_task_v_current"] = 2 - direct
+    else:
+        counts.update(current_publish=16*(2-direct), current_cast_bf16=16*(2-direct))
+    ticks = counts.copy()
+    counts.update(current_pipeline_blocks=2, current_direct_blocks=direct)
+    if engine:
+        counts["current_zero_skip"] = 32
+    return dict(row, phase_counts=counts, phase_ticks=ticks, other_ticks=1000-sum(ticks.values()))
+
+
+def test_current_extended_pairs_direct_and_pipeline_and_splits_waits(tmp_path):
+    result = _load(tmp_path, [_extended(e) for e in (0, 1, 2)])
+    cube, lane = _current(result), _current(result, "AIV1")
+    assert cube["matched_samples"] == 1
+    assert cube["phases"]["wait_task_v_current"]["p50_calls"] == 1
+    assert cube["kv_wait_total"]["p50_ticks_per_block"] == 1.5
+    assert _wait(result)["cross_wait_total"]["p50_ticks"] == 12
+    assert [cube[key]["p50"] for key in ("pipeline_blocks", "direct_blocks", "staged_blocks")] == [2, 1, 1]
+    assert lane["zero_skip"]["p50"] == 32
+    assert lane["phases"]["current_finite"]["p50_calls"] == 32
+    assert lane["phases"]["current_publish"]["p50_calls"] == 16
+    assert lane["producer_total"]["p50_ticks_per_block"] == 80
+
+
+def test_current_extended_rejects_inconsistent_direct_blocks(tmp_path):
+    actors = [_extended(0), _extended(1, direct=2), _extended(2)]
+    node, = _load(tmp_path, actors)["nodes"]
+    assert not node["counters_valid"] and "current_direct_blocks" in str(node["issues"])
+
+
+@pytest.mark.parametrize("error", ["layout", "clock", "zero_skip", "finite", "publish", "direct"])
+def test_invalid_current_routes_cannot_claim_reduced_work(tmp_path, error):
+    actor = _extended(2)
+    if error == "layout":
+        actor["current_layout"] = []
+    elif error == "clock":
+        actor["phase_ticks"]["current_direct_blocks"] = 1
+        actor["other_ticks"] -= 1
+    elif error == "zero_skip":
+        actor["phase_counts"]["current_zero_skip"] = 30
+    elif error == "finite":
+        actor["phase_counts"]["current_finite"] = 16
+    elif error == "publish":
+        actor["phase_counts"]["current_publish"] = 32
+    else:
+        del actor["phase_counts"]["current_direct_blocks"]
+    result = _load(tmp_path, [actor])
+    assert not result["nodes"][0]["counters_valid"]
+    assert "CURRENT_KV_BREAKDOWN" not in "\n".join(lines(result))
+
+
 def test_current_wait_and_load_totals_keep_legacy_call_semantics(tmp_path):
     actors = [_v4(0, 2), _v4(1, 2, empty=10, skipped=2), _v4(2, 2, empty=12)]
     result = _load(tmp_path, actors)
@@ -170,6 +228,7 @@ def test_current_wait_and_load_totals_keep_legacy_call_semantics(tmp_path):
     current = _current(result)
     assert current['matched_samples'] == 1 and current['unmatched_samples'] == 0
     assert current['blocks']['p50'] == 2
+    assert 'direct_blocks' not in current and 'wait_task_v_current' not in current['phases']
     first = current['phases']['wait_task_kv_current_first']
     assert first['p50_calls'] == first['p90_ticks'] == 1
     waits = _wait(result)

@@ -2,8 +2,8 @@
 
 Uses the existing CANN CPU-debug fixture and its independent oracle. Build
 both trees with their own headers, including attention_aligned_unpack.h.
-For serving C16, exercise prefilter (0x10) and early PV (0x20) independently
-on the same port binary. Use --baseline 17fc96c for the prefilter-on control.
+For serving C16, exercise prefilter, early PV and all eight current K/V
+combinations on the same port binary. Use --baseline d18426f for mask 63.
 No service, device access, modification of a checkout, or timing experiment.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ import struct
 import subprocess
 from threading import Event
 
+from oscar_ascend.ops.cv_dispatch import C16_PIPELINE_FLAGS
 from tools.cpu_debug_budget import check_budget, headroom, run_checked
 from tools.startup_threads import resolve_workers
 
@@ -30,10 +31,14 @@ PIPELINE = Path("csrc/experiments/cluster_pipeline_20261113")
 CASES = ("q4:0", "q4:0:full", "q4:1", "q4:0:fault", "q1:0", "q1:1",
          "q1:0:full", "q1:1:full", "q1:1:fault", "c4:0", "c4:1:fault", "c16:0", "c16:1:fault",
          "c4:0:serving", "c16:0:serving", "c16:0:fault:serving",
-         "c16:0:two:serving", "c16:1:multi:serving", "c16:1:multi:fault:serving")
+         "c16:0:hk2:serving", "c16:0:two:serving", "c16:1:multi:serving", "c16:1:multi:fault:serving")
 
 
 def c16_geometry(case):
+    if "hk2" in case.split(":"):
+        # The two heads exercise different starting addresses, both with
+        # ND row stride 512. The final five query groups also cover KV tails.
+        return dict(context=96, clusters=1, cores=2, corrupt_position=80, kv_heads=2)
     # One C16 cluster owns 16 * 21 tokens at GQA6. Use one core for two
     # consecutive clusters so the same flag bank must be reusable at exit.
     if "two" in case.split(":"):
@@ -92,7 +97,7 @@ def c16_baseline_mask(variants):
                   and any(isinstance(t, ast.Name) and t.id == "FEATURE_FLAGS" for t in stmt.targets))
     features = {item.value for item in preset.values if isinstance(item, ast.Constant)}
     mask = 15
-    for key, bit in (("experimental_c16_task_prefilter", 16), ("experimental_c16_early_pv", 32)):
+    for key, bit in C16_PIPELINE_FLAGS.items():
         if key in features:
             mask |= bit
     return mask
@@ -103,7 +108,9 @@ def case_arms(case, base_mask=15):
     if case.startswith("c16:") and case.endswith(":serving"):
         return {"base": ("base", base_mask),
                 "port_off": ("port", 15), "port_prefilter": ("port", 31),
-                "port_early_pv": ("port", 47), "port": ("port", 63)}
+                "port_early_pv": ("port", 47),
+                **{f"port_mask_{mask}": ("port", mask) for mask in range(63, 511, 64)},
+                "port": ("port", 511)}
     mask = 15 if case.endswith(":serving") else None
     return {"base": ("base", mask), "port": ("port", mask)}
 
@@ -131,26 +138,34 @@ def check_c16_tasks(output, case="c16:0:serving"):
     # A zero denotes a follower, while a negative count still needs handling.
     geometry = c16_geometry(case)
     context, members = geometry["context"], geometry["clusters"] * 16
+    heads = geometry.get("kv_heads", 1)
     tasks = list(struct.iter_unpack("<16q", (output / "tasks.bin").read_bytes()))
-    expected = ([21] * 3 + [0] * 60) * members + [1] * 3 + [-1] * 3
+    expected = ([21] * (3 * heads) + [0] * (60 * heads)) * members + [1] * (3 * heads) + [-1] * (3 * heads)
     if [task[1] for task in tasks] != expected:
         raise ValueError(f"{output}: C16 leader, follower, tail or padding coverage missing")
     for member in range(members + 1):
         token = member * 21
-        leader = (token, 21 if member < members else 1, 0, 64, context, 0, 0, 0, context, 0, 0)
-        if tasks[token * 3][:11] != leader:
-            raise ValueError(f"{output}: C16 history range/ownership differs at token {token}")
+        count = 21 if member < members else 1
+        for head in range(heads):
+            idx = (token * heads + head) * 3
+            leader = (token, count, head, 64, context, 0, 0, 0, context, 0, 0)
+            if tasks[idx][:11] != leader:
+                raise ValueError(f"{output}: C16 history range/ownership differs at token {token} head {head}")
+            current = (token, count, head, context, context + token + count, 0, 2, 2, context, 0, 0)
+            if tasks[idx + 2][:11] != current:
+                raise ValueError(f"{output}: C16 current range/ownership differs at token {token} head {head}")
 
 
 def check_c16_stats(output, case):
     # Counters come from the AIC after IsClusterMember. Task counts alone
     # would not catch a fallback to only independent single-query groups.
     geometry = c16_geometry(case)
-    clusters = geometry["clusters"]
+    heads = geometry.get("kv_heads", 1)
+    clusters = geometry["clusters"] * heads
     tiles = (geometry["context"] - 64 + 255) // 256
     stats = list(struct.iter_unpack("<8q", (output / "cluster_stats.bin").read_bytes()))
-    expected = (clusters, 16 * clusters, 1, tiles * clusters, 15 * tiles * clusters,
-                tiles, 16 * clusters, clusters)
+    expected = (clusters, 16 * clusters, heads, tiles * clusters, 15 * tiles * clusters,
+                heads * tiles, 16 * clusters, clusters)
     if len(stats) != geometry["cores"] or tuple(map(sum, zip(*stats))) != expected:
         raise ValueError(f"{output}: C16 actual cluster/tile counters differ from {expected}")
 
@@ -224,7 +239,7 @@ def wave_width(case, requested, remaining):
     # Long C16 simulations have exceeded 9 GiB per actor in this SDK.
     # Estimate 12 GiB per actor for these cases. Shorter fixtures have
     # smaller histories. These estimates do not set OS allocation limits.
-    long_cluster = case.startswith("c16:") and ("multi" in case or "two" in case)
+    long_cluster = case.startswith("c16:") and ("multi" in case or "two" in case or "hk2" in case)
     estimate = (36 if long_cluster else 12) * 1024**3
     if remaining < estimate:
         raise MemoryError(f"{case}: estimated working set exceeds remaining 80% memory budget")
