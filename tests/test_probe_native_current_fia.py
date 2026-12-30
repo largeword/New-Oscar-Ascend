@@ -38,10 +38,6 @@ def test_target_head_geometry_must_match_tp(tmp_path):
                                                         "head_dim": 256}}))
     target = {"model": str(model), "tensor_parallel_size": 4}
     assert _target_geometry(target) == (6, 1, 256)
-    assert _target_geometry({**target, "tensor_parallel_size": 2}) == (12, 2, 256)
-    assert _target_geometry({**target, "tensor_parallel_size": 8}) == (3, 1, 256)
-    with pytest.raises(NativeCurrentFIAProbeError):
-        _target_geometry({**target, "tensor_parallel_size": 6})
     config_path.write_text(json.dumps({"text_config": {"num_attention_heads": 0,
                                                         "num_key_value_heads": 4,
                                                         "hidden_size": 6144}}))

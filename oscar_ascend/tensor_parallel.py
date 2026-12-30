@@ -1,4 +1,4 @@
-"""Archive #86/#97/#179: preserve global KV identity under native TP sharding.
+"""Archive #86/#97: preserve global KV identity under native TP sharding.
 
 vLLM v0.30 QKVParallelLinear selects replicated KV weights with
 tp_rank // num_kv_head_replicas (references/vllm-v0.30.0, linear.py).

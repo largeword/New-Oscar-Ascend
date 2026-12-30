@@ -311,7 +311,7 @@ class OscarAttentionImpl(AttentionImpl):
                 state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
                 state.snapshots.sink_tokens, state.snapshots.recent_tokens,
                 state.snapshots.speculative_tokens, source_splits, self.scale, *mode_args, g.cube_cores,
-                *request_attrs, *((cluster_optimization_mask(self.provider.config, cv_name),)
+                *request_attrs, *((cluster_optimization_mask(self.provider.config),)
                                   if cv_name in CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS else ()),
                 *((self.provider.config.get("experimental_cluster_lazy_acc_init", False),)
                   if cv_name in CLUSTER_PIPELINE_CV_OPS else ()))

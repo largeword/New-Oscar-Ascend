@@ -224,7 +224,6 @@ def test_legacy_v3_16k_mixed_forward_selects_aligned_decode_and_c16_with_prepare
     f = _fixture(monkeypatch, True, tokens=probe.TOKENS, dim=256, data_device='meta')
     config = variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()), 'candidate')
     config['experimental_official_math'] = False  # This regression pins the retained v3 route.
-    config['oscar_dequant_policy'] = 'native_phase'  # fp32_metadata requires v4.
     f.impl.provider.config = config
     f.workspace.geometry = WorkspaceGeometry(probe.TOKENS, 6, 1, 256, cube_cores=20,
                                              history_cluster_size=16, c16_l1_reuse=True)
@@ -340,8 +339,7 @@ def test_prepare_gate_failure_blocks_managed_service_and_preserves_rc(monkeypatc
     assert status['failed_phase'] == 'mixed-prepare-reuse' and status['returncode'] == 2
     effective = json.loads((tmp_path/'effective-target.json').read_text())
     assert effective['experimental_prepare_reuse'] is True
-    assert effective['max_num_batched_tokens'] == 16384
-    assert effective['enable_prefix_caching'] is source['enable_prefix_caching'] is True
+    assert effective['max_num_batched_tokens'] == 16384 and effective['enable_prefix_caching'] is False
 
 
 @pytest.mark.parametrize('fault', ['none', 'wrong_mode', 'timing_present', 'missing_error', 'missing_consumer'])

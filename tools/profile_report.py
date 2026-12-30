@@ -1,7 +1,6 @@
 """Offline bounded text report. Missing evidence is never interpreted as zero cost."""
 import argparse
 import json
-import math
 import re
 import subprocess
 from collections import defaultdict
@@ -26,9 +25,6 @@ def read(path, default=None):
 
 def reconcile(tasks, traces):
     from tools.summarize_timer import _join_key, _compatible
-    if not traces:
-        stages = {'unknown': math.fsum(t['duration_ms'] for t in tasks)} if tasks else {}
-        return stages, dict(tasks=len(tasks), matched=0)
     lookup = defaultdict(list)
     for row in traces:
         if (key := _join_key(row)) is not None:
@@ -48,40 +44,7 @@ def reconcile(tasks, traces):
     return dict(stages), dict(tasks=len(tasks), matched=matched)
 
 
-def interval_stats(tasks):
-    """Task, union and >=2-active duration on a single device clock, in ms."""
-    result = dict(busy_union_ms=None, overlap_ms=None, span_ms=None)
-    if not tasks or tasks[0].get('device_id') is None:
-        return result
-    device = tasks[0]['device_id']
-    intervals = []
-    origin = None
-    for row in tasks:
-        if row.get('start_ms') is None or row.get('device_id') != device:
-            return result
-        start = row.get('start_ns')
-        if start is None:
-            start = round(row['start_ms'] * 1e6)
-        if origin is None:
-            origin = start
-        offset = (start - origin) / 1e6
-        intervals.append((offset, offset + row['duration_ms']))
-    intervals.sort()
-    end = overlap_end = intervals[0][0]
-    union = overlap = 0.0
-    for start, stop in intervals:
-        if start < end:
-            # Intersect this interval with the preceding union, counting
-            # triple or higher overlap just once.
-            common = min(stop, end)
-            overlap += max(0.0, common - max(start, overlap_end))
-            overlap_end = max(overlap_end, common)
-        union += max(0.0, stop - max(start, end))
-        end = max(end, stop)
-    return dict(busy_union_ms=union, overlap_ms=overlap, span_ms=end - intervals[0][0])
-
-
-def kernel_stats(tasks, span_ms=None):
+def kernel_stats(tasks):
     from tools.summarize_timer import _counter_stats
     groups = defaultdict(list)
     for row in tasks:
@@ -93,57 +56,10 @@ def kernel_stats(tasks, span_ms=None):
             index = (len(values)-1)*q
             lo = int(index)
             return values[lo]+(values[min(lo+1,len(values)-1)]-values[lo])*(index-lo)
-        total = math.fsum(values)
-        timing = interval_stats(rows)
-        union = timing['busy_union_ms']
-        result[name] = dict(count=len(rows), total_ms=total, mean_ms=total/len(rows),
+        result[name] = dict(count=len(rows), total_ms=sum(values), mean_ms=sum(values)/len(rows),
                             p50_ms=percentile(.5), p95_ms=percentile(.95), max_ms=values[-1],
-                            window_coverage_pct=100 * union / span_ms if span_ms and union is not None else None,
-                            counters=_counter_stats(rows), **timing)
+                            counters=_counter_stats(rows))
     return result
-
-
-def device_windows(directory, traces, reasons):
-    """Share one export selection, identity and time basis across both importers."""
-    from tools.profile_engines import read_tasks, task_exports, audit, aicpu_exports, unique_tasks
-    reasons = list(reasons)
-    files = task_exports(directory, reasons)
-    if len(files) != 1:
-        reasons.append(f'expected one usable device export, found {len(files)}; use --analyze for raw data')
-    primary = files[0] if len(files) == 1 else None
-    groups = defaultdict(list)
-    if primary:
-        for row in read_tasks(primary, reasons):
-            groups[row['device_id']].append(row)
-    auxiliary = aicpu_exports(directory, files, reasons)
-    cpu_traces = [row for row in traces if row.get('placement', {}).get('engine') == 'AI_CPU']
-    for row in [*auxiliary, *cpu_traces]:
-        groups.setdefault(row.get('device_id'), [])
-    if not groups:
-        groups[None] = []
-    for device, rows in groups.items():
-        missing = list(reasons)
-        tasks = unique_tasks(rows)
-        timeline = interval_stats(tasks)
-        if timeline['busy_union_ms'] is None:
-            missing.append('device/timestamp coverage incomplete; busy union unavailable')
-        if not any(t['counters'] for t in tasks):
-            missing.append('numeric PMU counters missing')
-        stages, attribution = reconcile(tasks, traces)
-        if not stages or stages.get('unknown', 0):
-            missing.append('target/draft device attribution incomplete')
-        families = defaultdict(float)
-        for task in tasks:
-            families[task['phase']] += task['duration_ms']
-        stats = kernel_stats(tasks, timeline['span_ms'])
-        yield dict(device_id=device, task_export=str(primary) if primary else None,
-                   task_sum_ms=math.fsum(t['duration_ms'] for t in tasks) if tasks else None,
-                   task_records=len(tasks), duplicates_excluded=len(rows) - len(tasks),
-                   kernels={k:v['total_ms'] for k,v in stats.items()}, kernel_stats=stats,
-                   attribution=attribution, families=dict(families), stages=stages,
-                   placement=audit(rows, [t for t in cpu_traces if t.get('device_id') == device],
-                                   [t for t in auxiliary if t.get('device_id') == device], primary=tasks),
-                   missing=missing, **timeline)
 
 
 def shapes(steps):
@@ -162,6 +78,8 @@ def shapes(steps):
 
 
 def evidence(root, rank=None, skip_trace=False, window=None):
+    from tools.summarize_timer import _union, _task_key
+    from tools.profile_engines import read_tasks, task_exports, audit, aicpu_exports
     from tools.profile_recovery import exclusive_scopes as _exclusive_scopes
     from tools.profile_stages import parse_stages
     root = Path(root)
@@ -192,6 +110,24 @@ def evidence(root, rank=None, skip_trace=False, window=None):
         print(f'[profile-report] reading {path.parent}', flush=True)
         missing = []
         recorded = [s for s in raw.get('steps', []) if s.get('recorded')]
+        tasks = []
+        csvs = task_exports(path.parent)
+        # Multiple exported copies are ambiguous: never sum them.
+        if len(csvs) != 1:
+            missing.append(f'expected one kernel_details export, found {len(csvs)}')
+        else:
+            tasks = read_tasks(csvs[0], missing)
+        placement_tasks = list(tasks)
+        unique = {}
+        for index, task in enumerate(tasks):
+            unique[_task_key(task) or ('missing_timestamp', index)] = task
+        tasks = list(unique.values())
+        intervals = [(k['start_ms'], k['start_ms']+k['duration_ms']) for k in tasks if k['start_ms'] is not None]
+        devices = {k['device_id'] for k in tasks if k['device_id'] is not None}
+        if not tasks or len(intervals) != len(tasks) or len(devices) > 1:
+            missing.append('device task/timestamp coverage incomplete or multiple devices')
+        if not any(k['counters'] for k in tasks):
+            missing.append('numeric PMU counters missing')
         for pattern in ('op_statistic*.csv', 'api_statistic*.csv'):
             files = list(path.parent.rglob(pattern))
             if not any(p.stat().st_size > 0 for p in files):
@@ -204,6 +140,11 @@ def evidence(root, rank=None, skip_trace=False, window=None):
             missing.append(f'expected one trace_view export, found {len(traces)}')
         else:
             trace_tasks = parse_stages(traces[0], missing)
+        stages, attribution = reconcile(tasks, trace_tasks)
+        if not stages:
+            missing.append('no device stage correlation evidence')
+        elif stages.get('unknown', 0) > 0:
+            missing.append('some device tasks have unknown target/draft attribution')
         if raw.get('status') != 'captured':
             missing.append('capture status: '+str(raw.get('status', 'unknown')))
         if path.parent.name == 'early' and sum(s.get('metadata', {}).get('bucket') in ('prefill', 'mixed') for s in recorded) < 8:
@@ -211,7 +152,10 @@ def evidence(root, rank=None, skip_trace=False, window=None):
         for flag in ('unexpected_graph_capture', 'error', 'dropped_scopes'):
             if any(s.get(flag) for s in raw.get('steps', [])):
                 missing.append(flag)
-        host, exclusive = defaultdict(float), defaultdict(float)
+        kernels, families, host, exclusive = (defaultdict(float) for _ in range(4))
+        for task in tasks:
+            kernels[task['name']] += task['duration_ms']
+            families[task['phase']] += task['duration_ms']
         for step in recorded:
             for name, value in _exclusive_scopes(step.get('scopes', [])).items():
                 exclusive[name] += value
@@ -219,16 +163,17 @@ def evidence(root, rank=None, skip_trace=False, window=None):
             for scope in step.get('scopes', []):
                 if 'end_ns' in scope:
                     host[scope['phase']] += (scope['end_ns']-scope['start_ns'])/1e6
-        for device in device_windows(path.parent, trace_tasks, missing):
-            window = dict(
-                rank=raw['rank'], window=path.parent.name, status='PARTIAL' if device['missing'] else 'captured',
-                batches=[s.get('batch_id') for s in recorded], steps=len(recorded),
-                decode_steps=sum(s['metadata']['bucket'] == 'decode' and
-                                 s['metadata'].get('scheduled_decode_requests', 0) >= s.get('min_decode_requests', 24)
-                                 for s in recorded),
-                shape=shapes(recorded), host_inclusive_ms=dict(host), host_exclusive_ms=dict(exclusive),
-                setup_ms=raw.get('setup_ms'), finalize_ms=raw.get('finalize_ms'), **device)
-            result['windows'].append(window)
+        window = dict(rank=raw['rank'], window=path.parent.name, status='PARTIAL' if missing else 'captured',
+                      batches=[s.get('batch_id') for s in recorded], steps=len(recorded),
+                      decode_steps=sum(s['metadata']['bucket'] == 'decode' and s['metadata'].get('scheduled_decode_requests', 0) >= s.get('min_decode_requests', 24) for s in recorded),
+                      task_sum_ms=sum(k['duration_ms'] for k in tasks),
+                      busy_union_ms=_union(intervals) if len(devices) <= 1 else None,
+                      kernels=dict(kernels), kernel_stats=kernel_stats(tasks), shape=shapes(recorded),
+                      attribution=attribution, families=dict(families), stages=dict(stages),
+                      host_inclusive_ms=dict(host), host_exclusive_ms=dict(exclusive), missing=missing,
+                      setup_ms=raw.get('setup_ms'), finalize_ms=raw.get('finalize_ms'),
+                      placement=audit(placement_tasks, trace_tasks, aicpu_exports(path.parent,csvs,missing)))
+        result['windows'].append(window)
     if run.get('mode') != 'control':
         for name in ('early', 'decode'):
             windows = [w for w in result['windows'] if w['window'] == name]
@@ -298,16 +243,6 @@ def attach_internal(result, directory, rank):
     result['internal']['source_capture_id'] = owner.get('capture_id')
 
 
-def _time(value):
-    return f'{value:.6f}' if value is not None else 'unknown'
-
-
-def _window_times(window):
-    return (f"device={window.get('device_id')} busy_union_ms={_time(window['busy_union_ms'])} "
-            f"overlap_ms={_time(window.get('overlap_ms'))} span_ms={_time(window.get('span_ms'))} "
-            f"records={window.get('task_records')} duplicates_excluded={window.get('duplicates_excluded')}")
-
-
 def report(root, rank=None, top=10, section='all', skip_trace=False, kernel=None, call=None, actor=None,
            breakdown_dir=None, engine=None):
     result = evidence(root, rank, skip_trace)
@@ -344,8 +279,6 @@ def report(root, rank=None, top=10, section='all', skip_trace=False, kernel=None
     windows = [w for w in result['windows'] if rank is None or w['rank'] == rank]
     for w in windows:
         lines.append(f"COVERAGE rank={w['rank']} {w['window']} {w['status']} steps={w['steps']} decode={w['decode_steps']}")
-        if w.get('task_export'):
-            lines.append(f"  DEVICE_EXPORT {w['task_export']} device={w.get('device_id')}")
         if w.get('source'):
             lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
         if w['missing']:
@@ -364,18 +297,14 @@ def report(root, rank=None, top=10, section='all', skip_trace=False, kernel=None
         # Default details: rank with highest task sum per window, never sum ranks.
         selected = windows if rank is not None or run.get('source') == 'vllm_profiler_config' else [max([w for w in windows if w['window'] == name], key=lambda w:w['task_sum_ms']) for name in sorted({w['window'] for w in windows})]
         for w in selected:
-            lines.append(f"DETAIL rank={w['rank']} {w['window']} task_sum_ms={w['task_sum_ms']:.3f} {_window_times(w)}")
+            lines.append(f"DETAIL rank={w['rank']} {w['window']} task_sum_ms={w['task_sum_ms']:.3f} busy_union_ms={w['busy_union_ms']}")
             if w.get('source'):
                 lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
             for key in (['stages', 'families', 'host_exclusive_ms'] if section == 'all' else ['stages'] if section == 'stages' else ['host_exclusive_ms', 'host_inclusive_ms'] if section == 'host' else []):
                 lines.append('  '+key+' '+json.dumps({k:round(v,3) for k,v in sorted(w[key].items(), key=lambda x:-x[1])[:top]}))
             if section in ('all', 'kernels'):
                 for name, duration in sorted(((n,v) for n,v in w['kernels'].items() if kernel is None or kernel in n), key=lambda x:-x[1])[:top]:
-                    stats = w['kernel_stats'][name]
-                    lines.append(f"  {duration:.3f} task-ms {name} records={stats['count']} "
-                                 f"mean_ms={_time(stats['mean_ms'])} p50_ms={_time(stats['p50_ms'])} "
-                                 f"p95_ms={_time(stats['p95_ms'])} union_ms={_time(stats['busy_union_ms'])} "
-                                 f"coverage_pct={_time(stats['window_coverage_pct'])}")
+                    lines.append(f'  {duration:.3f} task-ms {name[:120]}')
     if section in ('all', 'transfers'):
         lines.append('TRANSFER unknown: native capture has no transfer journal' if run.get('source') == 'vllm_profiler_config' else 'TRANSFER disabled/not applicable' if not offload.get('enabled') else 'TRANSFER host elapsed; nested/overlapping phases must not be summed.')
         if section == 'transfers':
@@ -415,27 +344,17 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
             if w['task_sum_ms'] is None:
                 lines.append(f"MISSING_CAPTURE {label} source={w.get('source', w['window'])}: " + '; '.join(w['missing']))
                 continue
-            lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} {_window_times(w)}")
+            lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
     for cw in results['oscar']['windows']:
-        matches = [w for w in results['baseline']['windows'] if w['window']==cw['window']]
-        peers = [w for w in results['oscar']['windows'] if w['window']==cw['window']]
-        device = cw.get('device_id')
-        if len(matches) > 1 or len(peers) > 1:
-            matches = [w for w in matches if device is not None and w.get('device_id') == device]
-            if len(matches) != 1 or sum(w.get('device_id') == device for w in peers) != 1:
-                lines.append(f"UNPAIRED {cw['window']} device={device} no unique device match")
-                continue
-        bw = matches[0] if len(matches) == 1 else None
+        bw = next((w for w in results['baseline']['windows'] if w['window']==cw['window']), None)
         if bw:
             from tools.profile_engines import compare_placement
-            devices = f"device={device} baseline_device={bw.get('device_id')}"
-            cw['baseline_device_id'] = bw.get('device_id')
             cw['placement_comparison'] = compare_placement(cw.get('placement', {}), bw.get('placement', {}))
-            lines.append(f'PLACEMENT_COMPARE {devices} exact shape/dtype/format evidence retained; role/mode matching unverified; no inferred Cube requirement.')
+            lines.append('PLACEMENT_COMPARE exact shape/dtype/format evidence retained; role/mode matching unverified; no inferred Cube requirement.')
         if bw and cw['window'] != 'native' and cw['task_sum_ms'] is not None and bw['task_sum_ms'] is not None:
             names = set(bw['families']) | set(cw['families'])
             delta = {n:round(cw['families'].get(n,0)-bw['families'].get(n,0),3) for n in names}
-            lines.append(f"FAMILY_DELTA {cw['window']} {devices} "+json.dumps(delta))
+            lines.append('FAMILY_DELTA '+cw['window']+' '+json.dumps(delta))
     for label, result in results.items():
         for w in result['windows']:
             if w['task_sum_ms'] is None:

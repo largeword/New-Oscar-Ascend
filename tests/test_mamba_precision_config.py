@@ -244,8 +244,7 @@ def test_standalone_rotation_entry_resolves_auto_before_profile_without_rewritin
     seen = []
     monkeypatch.setattr(prepare_rotations.os, "environ", dict(prepare_rotations.os.environ))
 
-    def prepare_double(selected, *, config_path, output, import_pair, workers):
-        assert workers == 3
+    def prepare_double(selected, *, config_path, output, import_pair):
         # This is the same raw file that the isolated collect() entry parses.
         capture_config = apply_model_options(
             json.loads(config_path.read_text()), require_model=True)
@@ -259,7 +258,7 @@ def test_standalone_rotation_entry_resolves_auto_before_profile_without_rewritin
         return {"host_only": True}
 
     monkeypatch.setattr(prepare_rotations, "prepare", prepare_double)
-    assert prepare_rotations.main(["--config", str(config_path), "--workers", "3"]) == 0
+    assert prepare_rotations.main(["--config", str(config_path)]) == 0
     assert json.loads(capsys.readouterr().out) == {"host_only": True}
     assert len(seen) == 1 and config_path.read_bytes() == before
 

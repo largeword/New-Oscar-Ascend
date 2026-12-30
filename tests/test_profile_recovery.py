@@ -20,15 +20,10 @@ def test_resume_reuses_complete_export(tmp_path, monkeypatch):
     output.mkdir(parents=True)
     (window/'window.json').write_text(json.dumps(dict(rank=0,status='captured',captures=['raw'])))
     for name in ('kernel_details.csv','op_statistic.csv','api_statistic.csv'):
-        (output/name).write_text('Name,Duration(us)\na,1\n')
+        (output/name).write_text('Name,Duration\na,1\n')
     (output/'trace_view.json').write_text('[{"ph":"X"}]')
     assert exports_ready(window/'raw')
     monkeypatch.setattr('tools.profile_recovery.subprocess.Popen', lambda *a, **k: pytest.fail('must reuse export'))
-    assert resume(tmp_path) == []
-    (output/'kernel_details.csv').write_text('Name,Duration(us)\n')
-    assert not exports_ready(window/'raw')
-    (window/'raw/op_summary_0.csv').write_text('Op Name,Task Duration(us),Task Start Time(us)\na,1,10\n')
-    assert exports_ready(window/'raw')
     assert resume(tmp_path) == []
     (output/'trace_view.json').write_text('[')
     assert not exports_ready(window/'raw')

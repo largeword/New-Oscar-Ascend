@@ -282,17 +282,13 @@ def candidate_receipt(config):
                                       kv_bypass=True,stable_addresses=True)
     report['runtime_precision']=probe.runtime_precision(config)
     report['operator_families']=probe.operators_for_config(config)
-    from oscar_ascend.ops.cv_dispatch import C16_PIPELINE_FLAGS
-    c16_mask = 15 | sum(bit for flag, bit in C16_PIPELINE_FLAGS.items() if config[flag])
-    report['attention_bundle']={'optimization_mask':15, 'c16_optimization_mask':c16_mask,
-                               'merge_bf16_output':True,'inverse_copy_elision':True,
+    report['attention_bundle']={'optimization_mask':15,'merge_bf16_output':True,'inverse_copy_elision':True,
                                'c4_resident_kv':True,'lazy_acc_init':True}
     report['merge_bf16_parity']={'status':'passed','cases':[
         {'dim':dim,'splits':splits,'native_copy_bit_parity':'passed','graph_replay':'passed'}
         for dim in (64,128,256) for splits in (1,3,6,128)]}
     for row in report['cases']:
-        row.update(operator=report['operator_families'][row['family']],
-                   optimization_mask=c16_mask if row['family']=='c16' else 15,merge_bf16_output=True,lazy_acc_init=True)
+        row.update(operator=report['operator_families'][row['family']],optimization_mask=15,merge_bf16_output=True,lazy_acc_init=True)
     return report
 
 

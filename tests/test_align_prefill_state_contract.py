@@ -1,10 +1,8 @@
 """Archive #157-163/#171/#174: real APC tail chunks retain prefill state.
 
-The legacy sparse checkout supplies the original scheduler, fold and state
-publication. The full v0.30 trees supply the missing align preprocessing and
-block-table gather. This mixed-source CPU witness checks their interface on
-synthetic states, without claiming an end-to-end release or NPU run.
-D.4: no historical KV materialization,
+Execute unchanged native scheduler, align preprocessing, block-table gather,
+fold and prefill state publication. State values are synthetic CPU witnesses;
+this is not device/model acceptance. D.4: no historical KV materialization,
 no new copy/page; only metadata routing of actual warm prompt work changes.
 """
 from __future__ import annotations
@@ -37,9 +35,7 @@ def plugin_cleanup(monkeypatch):
 
 def native_chain(monkeypatch):
     cache, scheduler, native_split, interface, _ = _setup(monkeypatch, 200, 'lease')
-    # The sparse scheduler fixture lacks the attention utility. Exercise the
-    # actual align gather in the full v0.30 checkout.
-    utils = definitions('references/vllm-v0.30.0/vllm/v1/attention/backends/utils.py',
+    utils = definitions('references/vllm/vllm/v1/attention/backends/utils.py',
         'align_prefill_native_utils', {'mamba_get_block_table_tensor'},
         {'torch': torch, 'MambaSpec': interface.MambaSpec}, monkeypatch)
     fold = definitions('references/vllm-ascend/vllm_ascend/ops/gdn_attn_builder.py',
@@ -102,10 +98,9 @@ def state_case(monkeypatch, context):
             tensor[dst].view(-1)[:selection.num_elements].copy_(selected)
         copy_log.append((source_index, dest_index, accepted_bias))
 
-    prep = definitions('references/vllm-ascend-v0.30.0/vllm_ascend/patch/worker/patch_mamba_utils.py',
-        'align_prefill_native_preprocess', {'preprocess_mamba', '_reset_layerwise_copy_meta'},
+    prep = definitions('references/vllm-ascend/vllm_ascend/patch/worker/patch_mamba_utils.py',
+        'align_prefill_native_preprocess', {'preprocess_mamba'},
         {'itertools': itertools, 'cdiv': lambda n, d: (n + d - 1) // d,
-         '_can_launch_triton_batch_memcpy': lambda: False,
          'mamba_utils': NS(collect_mamba_copy_meta=collect)}, monkeypatch).preprocess_mamba
     req = NS(num_computed_tokens=context, block_ids=[physical[0].tolist()] * 4)
     batch = NS(req_ids=['tail'], num_accepted_tokens_cpu=[1])

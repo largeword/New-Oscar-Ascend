@@ -102,13 +102,7 @@ def test_full_production_cann_tree_is_identical_to_accepted_performance_base():
              or (p.startswith('csrc/') and
                  (p.endswith('.cpp') or p == 'csrc/CMakeLists.txt'))]
     for path in paths:
-        # These two reviewed v0.30 kernel updates postdate the prefill fix.
-        # Pin them byte-for-byte as well, including the Q1 rollback.
-        revision = '9e89d32a7ada10f72765fce524c437b0c4001658' if path in {
-            'csrc/kernels/attention_aligned_unpack.h',
-            'csrc/kernels/attention_cv_official_decode.cpp',
-        } else ACCEPTED
-        original = subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT)
+        original = subprocess.check_output(['git','show',f'{ACCEPTED}:{path}'],cwd=ROOT)
         actual = (ROOT / path).read_bytes()
         if path in writer:
             text = actual.decode()

@@ -1,4 +1,4 @@
-// Archive #91/#126/#145/#164/#180 and D.4: CPU correctness only, never clock evidence.
+// Archive #91/#126/#145/#164 and D.4: CPU correctness only, never clock evidence.
 // Separate executables run production/diagnostic once from identical GM state.
 #include "tikicpulib.h"
 #include <cstdint>
@@ -22,9 +22,6 @@ extern "C" void oscar_prepare_official_attention_tasks_kernel(uint8_t*,uint8_t*,
 extern "C" void oscar_store_aligned_int2_kernel(uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,
     uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
     int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,float,float EXTRA);
-extern "C" void oscar_store_aligned_int2_runs_kernel(uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,
-    uint8_t*,uint8_t*,uint8_t*,uint8_t*,uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
-    int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,float,float,int32_t,uint8_t* EXTRA);
 namespace {
 struct Gm {
  uint8_t* allocation;uint8_t* ptr;size_t size;
@@ -60,21 +57,6 @@ int main(int argc,char** argv){
     packed.ptr,rawK.ptr,rawV.ptr,tags.ptr,storeStatus.ptr,tokens,heads,dim,blockTokens,blocks,0,
     blockTokens*144,6*dim,6*dim,6,2,4,0.96F,0.92F CALL_EXTRA);
   for(Gm* output:{&packed,&rawK,&rawV,&tags,&storeStatus})output->Export(file);
-  // Fresh state for each runs variant, including the independent opt3/4 counters.
-  for (int32_t flags : {1,2,3,7}) {
-    Gm codes(packed.size),rawKey(rawK.size),rawValue(rawV.size),windowTags(tags.size),
-       errors(storeStatus.size),counters(32*4*8);
-    std::memset(counters.ptr,0,counters.size);
-    ICPU_RUN_KF(oscar_store_aligned_int2_runs_kernel,4,key.ptr,value.ptr,key.ptr,value.ptr,
-      slots.ptr,positions.ptr,codes.ptr,rawKey.ptr,rawValue.ptr,windowTags.ptr,errors.ptr,
-      tokens,heads,dim,blockTokens,blocks,0,blockTokens*144,6*dim,6*dim,6,2,4,0.96F,0.92F,
-      flags,counters.ptr CALL_EXTRA);
-    for(Gm* output:{&codes,&rawKey,&rawValue,&windowTags,&errors,&counters})output->Export(file);
-    if(std::memcmp(codes.ptr,packed.ptr,packed.size) || std::memcmp(errors.ptr,storeStatus.ptr,storeStatus.size)
-       || std::memcmp(rawKey.ptr,rawK.ptr,rawK.size) || std::memcmp(rawValue.ptr,rawV.ptr,rawV.size)
-       || std::memcmp(windowTags.ptr,tags.ptr,tags.size))
-      throw std::runtime_error("runs writer differs from original writer");
-  }
   // Poison on padding must be cleared; active nonfinite status must remain.
   key.Put<uint16_t>(3*dim,0x7fc0);key.Put<uint16_t>(6*dim,0x7fc0);
   Gm query(tokens*dim*2),queryStatus(tokens*4);
@@ -90,7 +72,7 @@ int main(int argc,char** argv){
   ICPU_RUN_KF(oscar_merge_lse_bf16_kernel,4,partial.ptr,lse.ptr,out.ptr,outLse.ptr,status.ptr,rows,splits,dim CALL_EXTRA);
   out.Export(file);outLse.Export(file);status.Export(file);
   for(Gm* input:{&key,&value,&slots,&positions,&partial,&lse,&bank,&selector,&starts,&lengths})input->Check();
-  std::cout<<"INTERNAL_SUPPORT_CPU completed prepare=1 store_once=1 runs=4 query=1 merge=1 canaries=unchanged timing=not_measured\n";
+  std::cout<<"INTERNAL_SUPPORT_CPU completed prepare=1 store_once=1 query=1 merge=1 canaries=unchanged timing=not_measured\n";
   return 0;
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

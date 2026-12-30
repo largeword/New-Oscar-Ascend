@@ -136,9 +136,7 @@ def test_official_current_buffers_cover_full_input_even_with_bounded_history_cap
 
 
 @pytest.mark.parametrize('draft',[False,True])
-@pytest.mark.parametrize('mode,options', [('v1', ()), ('b', ()), ('c', ()), ('c', (4,)), ('c', (2, 3, 4))])
-def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token(monkeypatch,draft,mode,options):
-    from oscar_ascend.attention_options import FLAGS
+def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token(monkeypatch,draft):
     from oscar_ascend.integration import current_only_dispatch as dispatch
     from oscar_ascend.integration.current_only_plan import plan_current_suffix
     from oscar_ascend.integration.metadata import OscarMetadata
@@ -161,41 +159,16 @@ def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token
             assert rk.data_ptr()==wk.data_ptr() and rv.data_ptr()==wv.data_ptr()
             assert torch.equal(rv,torch.matmul(v.view(1,1,d),s.rotation_v_bf16))
             args[6].zero_();events.append('store')
-        def store_aligned_int2_runs_out(self,*args):
-            expected_flags = int(3 in options) | (int(4 in options) << 1)
-            assert expected_flags and args[-2:] == (expected_flags, None)
-            self.store_aligned_int2_out(*args[:-2])
-            events.append('writer_options')
     ops=CurrentOps()
-    config = {'experimental_official_math':True,'current_fia_mode':mode}
-    config.update({FLAGS[number]: True for number in options})
     impl=NS(num_heads=h,num_kv_heads=1,head_size=d,scale=d**-.5,
-        provider=NS(ops=ops,config=config,layer_state=lambda _:s))
-    project = dispatch.project_inputs
-    def check_projection(*args, allow_strided):
-        assert allow_strided == (2 in options)
-        return project(*args, allow_strided=allow_strided)
-    monkeypatch.setattr(dispatch, 'project_inputs', check_projection)
+        provider=NS(ops=ops,config={'experimental_official_math':True},layer_state=lambda _:s))
     def native_current(qr,kr,vr,cumulative,**kwargs):
         assert qr.data_ptr()==w.query_input.data_ptr()
         assert vr.data_ptr()==w.value_rot_bf16.data_ptr()
         assert cumulative==(1,)
         events.append('fia_rotated')
         return vr.expand(1,h,d).contiguous(),torch.zeros(1,h,1)
-    if mode == 'v1':
-        monkeypatch.setattr(dispatch, 'native_current_partial', native_current)
-    else:
-        def v2_out(qr, kr, vr, cumulative, *, layout, output, lse, lse_scratch, **kwargs):
-            assert layout == ('TND' if mode == 'c' else 'BSND')
-            assert output.data_ptr() == w.query_rot_bf16.data_ptr() != qr.data_ptr()
-            assert lse.data_ptr() == w.lse.data_ptr()
-            current, logsum = native_current(qr, kr, vr, cumulative)
-            output.copy_(current)
-            lse.copy_(logsum)
-            return output, lse
-        monkeypatch.setattr(dispatch, 'current_fia_v2_out', v2_out)
-    reported = []
-    monkeypatch.setattr(dispatch, 'record_current_fia', lambda **fields: reported.append(fields))
+    monkeypatch.setattr(dispatch,'native_current_partial',native_current)
     monkeypatch.setattr(dispatch,'guard_current_slots',lambda ops,status,slots,n:status[:n].zero_())
     meta=OscarMetadata(torch.tensor([0,1],dtype=torch.int32),torch.tensor([1],dtype=torch.int32),
         torch.zeros(1,1,dtype=torch.int32),torch.tensor([0],dtype=torch.int32),1,1,1,1,
@@ -204,9 +177,7 @@ def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token
     plan=plan_current_suffix((0,1),(1,),actual_tokens=1,padded_tokens=1)
     output=torch.empty_like(q)
     dispatch.dispatch_current_suffix(impl,NS(layer_name='test'),q,k,v,object(),meta,output,plan)
-    assert events == ['prepare','fia_rotated','store'] + (['writer_options'] if 4 in options else [])
-    assert reported == [dict(mode=mode, stage='mtp' if draft else 'main',
-                             lengths=(1,), api='v1' if mode == 'v1' else 'v2')]
+    assert events==['prepare','fia_rotated','store']
     # Exact 2x2 rotation-roundtrip from the pinned official Torch functions.
     assert torch.equal(output.view(1,h,d)[0,:,:2],torch.full((h,2),1.0078125,dtype=torch.bfloat16))
     assert torch.count_nonzero(output.view(1,h,d)[0,:,2:])==0

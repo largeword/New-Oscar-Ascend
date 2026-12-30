@@ -22,9 +22,8 @@ from .deploy import _temporary_process_context
 from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_for_release
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
-from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
-from .serving_variants import (add_attention_options, c16_disable_kwargs, c16_optimization_logs, variant_config,
-                               variant_features, runtime_feature_summary)
+from .target_cli import target_env, serve_argv, diagnose_guard_enabled
+from .serving_variants import add_offload_option, select_offload, add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,10 +231,11 @@ def _phase(name: str, command: list[str], *, config: dict, env: dict,
 
 def _preflight(config_path: Path, config: dict, env: dict, log_dir: Path,
                status: dict, variant: str) -> None:
+    from .offload_dependencies import offload_install_dependencies
     python = sys.executable
     for name, command in (
         ("install-dependencies", [python, "-m", "pip", "install", "setuptools>=69", "wheel",
-                                   "pybind11>=3", "cmake>=3.26", "ninja", "pytest"]),
+                                   "pybind11>=3", "cmake>=3.26", "ninja", "pytest", *offload_install_dependencies(config, env)]),
         ("install-plugin", [python, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
                             "-e", str(ROOT)]),
     ):
@@ -271,10 +271,6 @@ def _preflight(config_path: Path, config: dict, env: dict, log_dir: Path,
         raise RuntimeError("signed build and real NPU CV/rotation evidence incomplete")
     status["operator_gate"] = evidence
     atomic_json(log_dir / "status.json", status)
-    mode = config.get("current_fia_mode")
-    if mode in ("b", "c"):
-        _phase("qualify-current-fia", current_fia_qualification_argv(config_path, mode, ensure=mode == "c"),
-               config=config, env=env, log_dir=log_dir, status=status)
     current = ensure_native_current_attention(config_path, config,
                 ROOT / "configs/acceptance.json", log_dir / "accuracy")
     if current.get("status") != "passed" or current.get("resource_release") != "passed":
@@ -1207,9 +1203,8 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["enable_prefix_caching"] = enable_prefix_caching
         if diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None),
-                                current_fia=getattr(model_options, "current_fia", None),
-                                **c16_disable_kwargs(model_options))
+        selected = select_offload(selected, getattr(model_options, "kv_offload", None))
+        config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
             status.update(measurement='operator_correctness_probe' if probe_only else 'service_correctness_and_passive_counters',
@@ -1247,9 +1242,6 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             env["OSCAR_PASSIVE_TIMING_CONTROL"] = str(control)
         _terminal(f"[oscar] OBSERVE_START variant={variant} devices={','.join(map(str,config['devices']))} "
                   f"port={config['port']} log={log_dir} user_load_only=true")
-        if variant == "candidate":
-            for line in c16_optimization_logs(config):
-                _terminal(line)
         _terminal("[oscar] PERF_RUNTIME_CONFIG "+json.dumps(runtime_feature_summary(config,variant),
                   sort_keys=True,separators=(",",":")))
         _terminal("[oscar] MODEL_SELECTION " + json.dumps(config["model_resolution"],
@@ -1447,6 +1439,7 @@ def main(argv=None) -> int:
                         help="mixed shapes are included in the candidate optimization gate; retains the legacy diagnostic for older presets")
     parser.add_argument("--diagnose-trap", action="store_true",
                         help="attribute guard site/family/code with host sync and eager service; timings are invalid for performance")
+    add_offload_option(parser)
     add_model_arguments(parser)
     add_attention_options(parser)
     args = parser.parse_args(argv)
@@ -1459,8 +1452,8 @@ def main(argv=None) -> int:
             selected["enable_prefix_caching"] = args.enable_prefix_caching
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, args.variant, attention_opts=args.attention_opts, current_fia=args.current_fia,
-                                **c16_disable_kwargs(args))
+        selected = select_offload(selected, args.kv_offload)
+        config = variant_config(selected, args.variant, attention_opts=args.attention_opts)
         from .device_config import validate_placement
         validate_placement(config)
         diagnostic = diagnose_guard_enabled(config)
@@ -1468,8 +1461,6 @@ def main(argv=None) -> int:
             parser.error("--diagnose-trap requires an OSCAR service, not native or probe-only")
         phases = ["install", "signed_operator_gate" if args.variant != "native" else "native_start"]
         if args.variant == "candidate":
-            if config.get("current_fia_mode") in ("b", "c"):
-                phases.append("qualify-current-fia")
             if config.get("experimental_official_math", False):
                 phases.append("official_rotation_merge_precision_error_graph_gate")
             elif config.get("experimental_aligned_math", False):

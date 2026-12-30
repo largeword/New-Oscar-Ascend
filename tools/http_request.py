@@ -16,8 +16,7 @@ def main():
         request = json.loads(request_path.read_text())
         atomic_json(response_path.with_name("client-state.json"), {"state": "waiting_for_http_response",
                     "wall_time": time.time(), "prompt_tokens": len(request["payload"]["prompt"])})
-        body = _http(request["url"], payload=request["payload"], timeout=request["timeout"],
-                     dp_index=request.get("dp_index"))
+        body = _http(request["url"], payload=request["payload"], timeout=request["timeout"])
         result = {"status": "passed", "body": json.loads(body)}
         code = 0
     except Exception as error:

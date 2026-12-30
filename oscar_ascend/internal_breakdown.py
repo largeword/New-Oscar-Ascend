@@ -14,7 +14,7 @@ import re
 import threading
 import time
 
-from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,C16_OP,
+from .internal_breakdown_schema import (SCHEMA_ID,CLOCK_HZ,CLOCK_SOURCE,PHASES,
                                        bank_words,decode_bank)
 
 _observer=None
@@ -151,10 +151,7 @@ class Observer:
             if self.session:
                 # Device context may be poisoned; do not conceal original error.
                 try:self.close()
-                except BaseException as close_error:
-                    self.errors.append(f'diagnostic cleanup failed: {close_error}')
-                    if hasattr(error, 'add_note'):
-                        error.add_note(self.errors[-1])
+                except BaseException:pass
         else:self.poll()
 
     @contextmanager
@@ -187,9 +184,7 @@ class Observer:
     def flush(self):
         rows=[];banks=[]
         for (name,mode),bank in self.banks.items():
-            decoded=decode_bank(bank.cpu().tolist(), self.samples, self.epoch,
-                                expected_mixed=name.startswith("attention_cv_"),
-                                expected_c16=name == C16_OP)
+            decoded=decode_bank(bank.cpu().tolist(),self.samples,self.epoch)
             by_node={}
             for actor in decoded['actors']:
                 node=self.nodes.get(actor['node_id'])
@@ -248,8 +243,8 @@ class OpsProxy:
         if name in self.observer.operators:
             if name not in self.cache:self.cache[name]=lambda *args:self.observer.route(name,args)
             return self.cache[name]
-        if name.startswith(('attention_cv_official', 'store_aligned_int2')):
-            raise RuntimeError(f'active operator lacks internal diagnostic clone: {name}')
+        if name.startswith('attention_cv_official'):
+            raise RuntimeError(f'active CV operator lacks internal diagnostic clone: {name}')
         return getattr(self.original,name)
 
 

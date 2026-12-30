@@ -1,4 +1,4 @@
-"""Archive #176/#180. Build and load-check internal phases without a device."""
+"""Build a source-identity checked internal-phase library; never query a device."""
 from __future__ import annotations
 import argparse
 import ast
@@ -6,14 +6,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 import sys
 import uuid
 from .build_c16_timer import discover_toolchain, _phase, _signature, _writable_destination
 from .environment import file_fingerprint
 from .phase import atomic_json
-from .startup_threads import resolve_workers
 from oscar_ascend.internal_breakdown_schema import SCHEMA_ID, CLOCK_HZ, CLOCK_SOURCE
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -40,56 +38,19 @@ def validate_schemas(generation):
 
 def source_hashes():
     hashes={"csrc/"+k:v for k,v in file_fingerprint(ROOT/'csrc').items()}
-    for name in ('oscar_ascend/internal_breakdown_schema.py','tools/build_internal_breakdown.py',
-                 'tools/generate_internal_v4.py'):
+    for name in ('oscar_ascend/internal_breakdown_schema.py','tools/build_internal_breakdown.py'):
         hashes[name]=digest(ROOT/name)
     return hashes
 
 
-def check_linkage(artifacts, *, env, timeout):
-    """Resolve full C++ signatures against the paired diagnostic kernels only."""
-    def symbols(key, selection):
-        output = subprocess.check_output(
-            ['nm', '-D', '--format=posix', selection, artifacts[key]],
-            env=env, text=True, timeout=timeout)
-        return {line.split()[0] for line in output.splitlines()
-                if line.startswith('_ZN12oscar_ascend')}
-
-    required = symbols('library', '--undefined-only')
-    missing = required - symbols('kernel_library', '--defined-only')
-    if not required or missing:
-        raise ValueError('diagnostic OSCAR launch symbols missing: ' +
-                         (', '.join(sorted(missing)) or 'empty imports'))
-    return len(required)
-
-
-def validate_libraries(artifacts, generation, **common):
-    count = check_linkage(artifacts, env=common['env'], timeout=common['timeout'])
-    # Use a new process even on cache hits. A production library already
-    # loaded by the parent must not satisfy a stale diagnostic reference.
-    _phase('internal-load', [sys.executable, '-c', """
-import sys
-import torch
-for library in sys.argv[1:3]:
-    torch.ops.load_library(library)
-for name in sys.argv[3:]:
-    if not torch._C._dispatch_has_kernel_for_dispatch_key('oscar_internal_ops::' + name, 'PrivateUse1'):
-        raise RuntimeError('diagnostic binding missing for ' + name)
-print('loaded diagnostic extension and checked', len(sys.argv[3:]), 'operators')
-""", artifacts['kernel_library'], artifacts['library'], *generation['operators']], **common)
-    return {'linked_symbols': count, 'loaded_operators': len(generation['operators'])}
-
-
-def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=None,timeout=1800):
-    jobs = resolve_workers(jobs)
-    if soc!='ascend910b4' or not 0<timeout<float('inf'):
+def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=2,timeout=1800):
+    if soc!='ascend910b4' or type(jobs) is not int or jobs<1 or not 0<timeout<float('inf'):
         raise ValueError('diagnostic requires ascend910b4 and positive jobs/timeout')
     output=_writable_destination(output);log_dir=_writable_destination(log_dir)
     base=_writable_destination(output_dir or ROOT/'build/internal_breakdown')
     hashes=source_hashes();toolchain,env=discover_toolchain(soc,os.environ.copy())
     for key in tuple(env):
         if key.startswith('OSCAR_INTERNAL_BREAKDOWN'):env.pop(key)
-    common=dict(log_dir=log_dir,env=env,timeout=timeout)
     config={'source_sha256':hashes,'toolchain':toolchain,'schema_id':SCHEMA_ID,'clock_hz':CLOCK_HZ}
     signature=_signature(config);cache=base/signature;receipt_path=cache/'completed.json'
     if receipt_path.is_file():
@@ -101,16 +62,12 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=None,timeout=1
                 and bool(old['generation']['operator_sources'])
                 and all(Path(old[k]).is_file() and digest(old[k])==old[k+'_sha256'] for k in ('library','kernel_library')))
         except (OSError,ValueError,KeyError,TypeError):reusable=False
-        if reusable:
-            old['host_validation'] = validate_libraries(old, old['generation'], **common)
-            atomic_json(output,old)
-            return old
+        if reusable:atomic_json(output,old);return old
     attempt=cache/('attempt-'+uuid.uuid4().hex);generated=attempt/'generated';cmake=attempt/'cmake'
     attempt.mkdir(parents=True)
-    _phase('internal-generate',[sys.executable,'-m','tools.generate_internal_v4','--output-dir',str(generated)],**common)
+    common=dict(log_dir=log_dir,env=env,timeout=timeout)
+    _phase('internal-generate',[sys.executable,str(SOURCE/'generate.py'),'--output-dir',str(generated)],**common)
     generation=json.loads((generated/'generation.json').read_text())
-    if generation['schema_id'] != SCHEMA_ID:
-        raise ValueError('diagnostic generator and counter schema differ')
     validate_schemas(generation)
     args=[toolchain['cmake'],'-S',str(SOURCE),'-B',str(cmake),f'-DASCEND_HOME_PATH={toolchain["cann"]}',
           f'-DSOC_VERSION={soc}',f'-DTORCH_NPU_PATH={toolchain["package_paths"]["torch_npu"]}',
@@ -125,12 +82,11 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=None,timeout=1
         path=Path(artifacts[key]).resolve()
         if not path.is_relative_to(cmake.resolve()) or not path.is_file():raise ValueError('missing diagnostic artifact')
         artifacts[key+'_sha256']=digest(path)
-    validation = validate_libraries(artifacts, generation, **common)
     if source_hashes()!=hashes:raise RuntimeError('sources changed during build; refusing stale diagnostic library')
     receipt=dict(artifacts)
     receipt.update(status='built',schema_id=SCHEMA_ID,signature=signature,source_sha256=hashes,
                  clock_hz=CLOCK_HZ,clock_source=CLOCK_SOURCE,soc=soc,configuration=config,
-                 generation=generation,host_validation=validation,device_validation='not_run')
+                 generation=generation,device_validation='not_run')
     atomic_json(receipt_path,receipt);atomic_json(output,receipt)
     return receipt
 
@@ -138,7 +94,7 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=None,timeout=1
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--log-dir',type=Path,required=True);p.add_argument('--output-dir',type=Path)
-    p.add_argument('--soc',default='ascend910b4');p.add_argument('--jobs',default='auto')
+    p.add_argument('--soc',default='ascend910b4');p.add_argument('--jobs',type=int,default=2)
     p.add_argument('--timeout',type=float,default=1800);p.add_argument('--plan',action='store_true')
     args=p.parse_args(argv)
     if args.plan:

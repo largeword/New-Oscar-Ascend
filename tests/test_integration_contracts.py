@@ -50,31 +50,6 @@ def _options(argv):
 
 
 class TargetContracts(unittest.TestCase):
-    def test_h14_command_matches_supplied_appendix_a(self):
-        doc = (ROOT / "oscar_ascend_agent_start.md").read_text()
-        appendix = doc.split("## 附录 A：", 1)[1]
-        command = appendix.split("```bash", 1)[1].split("```", 1)[0]
-        expected = shlex.split(command.replace("\\\n", " "))[1:]
-        # 2026-10-18 authorized model/weight-quantization/dtype changes only;
-        # retain the historical appendix for all scheduling/MTP/graph options.
-        expected[1] = "/models/Qwen3.8-27B"
-        expected[expected.index("--served-model-name") + 1] = "qwen3.8"
-        if "--quantization" in expected:
-            start = expected.index("--quantization")
-            expected[start:start + 2] = []
-        if "--dtype" not in expected:
-            expected += ["--dtype", "bfloat16"]
-        # The v0.30 release uses APC with the explicit 16384-token budget.
-        expected = ["--enable-prefix-caching" if arg == "--no-enable-prefix-caching" else arg
-                    for arg in expected]
-        if "--enable-prefix-caching" not in expected:
-            expected += ["--enable-prefix-caching"]
-        if "--max-num-batched-tokens" not in expected:
-            expected += ["--max-num-batched-tokens", "16384"]
-        expected[expected.index("--hf-overrides") + 1] = "{}"  # native checkpoint RoPE
-        config = json.loads((ROOT / "configs/target.json").read_text())
-        self.assertEqual(_options(target_cli.serve_argv(config)), _options(expected))
-
     def test_existing_plugin_allowlist_cannot_exclude_ascend(self):
         result = target_cli.target_env({"devices": [4, 5, 6, 7]}, {"VLLM_PLUGINS": "other_plugin"})
         self.assertEqual(set(result["VLLM_PLUGINS"].split(",")),

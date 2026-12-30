@@ -25,8 +25,8 @@ from test_runtime_native import definitions
 def test_real_impl_native_later_batches_reuse_poisoned_flat_workspace(monkeypatch):
     native, states, modes = _native(monkeypatch)
     builder = make_builder(monkeypatch)
-    forward = definitions("oscar_ascend/integration/impl.py", "small_mtp_flow", set(),
-        {"__package__": "oscar_ascend.integration", "torch": torch, "use_native_current": use_native_current,
+    forward = definitions("oscar_ascend/integration/impl.py", "oscar_ascend.integration.small_mtp_flow", set(),
+        {"torch": torch, "use_native_current": use_native_current,
          "can_reuse_prepare": can_reuse_prepare, "invalidate_prepare_reuse": invalidate_prepare_reuse,
          "project_inputs": project_inputs,
          "OscarReadinessError": OscarReadinessError, "phase": lambda *a, **k: nullcontext(),

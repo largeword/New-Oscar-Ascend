@@ -1,41 +1,47 @@
 """Host checks for independent dense replicas under the v0.30 engine."""
 import os
 from types import SimpleNamespace as NS
+from typing import cast
 
 import pytest
 import torch
 
-from oscar_ascend import plugin, telemetry
+from oscar_ascend import plugin
 from oscar_ascend.integration import compact_later_mtp as compact, model_identity
 from test_compact_later_mtp import _case
 from test_plugin import runner_module
 from test_runtime_native import definitions
-from tools.target_cli import target_env
+from tools.device_config import resolve_visible_devices
 
 
-@pytest.mark.parametrize("dp,tp,devices,groups", [
-    (1, 4, [4, 5, 6, 7], [[4, 5, 6, 7]]),
-    (2, 4, list(range(8)), [[0, 1, 2, 3], [4, 5, 6, 7]]),
-    (2, 2, [6, 7, 4, 5, 2, 3, 0, 1], [[6, 7], [4, 5]]),
-    (4, 1, list(reversed(range(8))), [[7], [6], [5], [4]]),
-    (8, 1, list(range(8)), [[n] for n in range(8)]),
+@pytest.mark.parametrize("dp,tp,mask,ids,groups", [
+    (2, 4, "0,1,2,3,4,5,6,7", None, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+    (2, 2, "6,7,4,5,2,3,0,1", [5, 4, 1, 0], [[3, 2], [7, 6]]),
+    (2, 2, None, [4, 5, 6, 7], [[4, 5], [6, 7]]),
+    (4, 1, "7,6,5,4,3,2,1,0", None, [[7], [6], [5], [4]]),
+    (8, 1, "0,1,2,3,4,5,6,7", None, [[n] for n in range(8)]),
 ])
-def test_native_device_groups_match_plugin_selection(monkeypatch, dp, tp, devices, groups):
+def test_native_device_groups_match_plugin_selection(monkeypatch, dp, tp, mask, ids, groups):
     key = "ASCEND_RT_VISIBLE_DEVICES"
-    env = target_env({"devices": devices, "tensor_parallel_size": tp, "data_parallel_size": dp}, {})
-    monkeypatch.setenv(key, env[key])
-    platform = NS(device_control_env_var=key,
+    if mask is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, mask)
+    platform = NS(device_control_env_var=key, device_control_id_to_physical_device_id=int,
                   device_id_to_physical_device_id=lambda i: int(os.environ[key].split(",")[i]))
+    native_args = definitions("references/vllm-v0.30.0/vllm/engine/arg_utils.py",
+                              "dense_dp_args", set(), {"current_platform": platform, "os": os,
+                                                       "envs": NS(), "cast": cast},
+                              monkeypatch, methods=[("EngineArgs", "_resolve_device_ids")])
     native_utils = definitions("references/vllm-v0.30.0/vllm/v1/engine/utils.py", "dense_dp_groups",
-                               {"get_physical_gpu_ids_for_local_dp_rank", "set_assigned_physical_gpu_ids_for_dp_rank"},
+                               {"get_physical_gpu_ids_for_local_dp_rank"},
                                {"current_platform": platform, "os": os}, monkeypatch)
-    config = NS(parallel_config=NS(world_size=tp, local_world_size=tp))
-    actual = []
-    for index in range(dp):
-        native_utils.set_assigned_physical_gpu_ids_for_dp_rank(config, index)
-        actual.append(config.parallel_config.assigned_physical_gpu_ids)
+    selected = resolve_visible_devices(tp, dp, os.environ, ids)
+    assigned = native_args._resolve_device_ids(NS(device_ids=ids, distributed_executor_backend="mp"))
+    actual = [native_utils.get_physical_gpu_ids_for_local_dp_rank(
+        key, index, tp, user_assigned_gpu_ids=assigned) for index in range(dp)]
     assert actual == groups
-    assert [device for group in actual for device in group] == devices[:dp * tp]
+    assert [device for group in actual for device in group] == selected[:dp * tp]
 
 
 @pytest.fixture
@@ -55,7 +61,8 @@ def replica(monkeypatch):
 
 
 @pytest.mark.parametrize("dp,tp", [(1, 8), (2, 4), (4, 2), (8, 1)])
-def test_worker_identity_survives_dense_dp_reset(replica, monkeypatch, capsys, dp, tp):
+@pytest.mark.parametrize("offload", [True, False])
+def test_worker_identity_survives_dense_dp_reset(replica, monkeypatch, capsys, dp, tp, offload):
     module = runner_module()
     cls = module.NPUModelRunner
     cls._reshape_kv_cache_tensors = lambda self, config, raw, kernel_block_sizes=None: raw
@@ -63,24 +70,19 @@ def test_worker_identity_survives_dense_dp_reset(replica, monkeypatch, capsys, d
     monkeypatch.setattr(plugin, "_patches", [])
     monkeypatch.setattr(plugin, "require_runtime", lambda: NS(config={"data_parallel_size": dp}))
     monkeypatch.setattr(model_identity, "validate_runner_model_identity", lambda config, runner: None)
-    events = []
-    monkeypatch.setenv("OSCAR_TRACE_DIR", "probe")
-    monkeypatch.setattr(telemetry, "emit_once", lambda name, **fields: events.append((name, fields)))
     plugin._patch_runner(module)
     for index in range(dp):
         for rank in range(tp):
             runner = cls()
             runner.tp_rank = rank
             runner.device = f"npu:{index * tp + rank}"
-            runner.vllm_config = NS(parallel_config=replica(dp, index, tp), kv_transfer_config=None)
+            runner.vllm_config = NS(parallel_config=replica(dp, index, tp),
+                                    kv_transfer_config=object() if offload else None)
             assert runner.load_model("initial") == "initial"
             assert runner.load_model("reload") == "reload"
-            expected = [
+            assert capsys.readouterr().out.splitlines() == [
                 f"[oscar] WORKER_TOPOLOGY dp_index={index} dp_size={dp} tp_rank={rank} "
-                f"tp_size={tp} device={runner.device}"] if dp > 1 else []
-            assert capsys.readouterr().out.splitlines() == expected
-    assert events == ([("worker_topology", {"dp_index": i, "tp_rank": r})
-                       for i in range(dp) for r in range(tp)] if dp > 1 else [])
+                f"tp_size={tp} device={runner.device} offload={'on' if offload else 'off'}"]
 
 
 @pytest.mark.parametrize("dp", [1, 2, 4, 8])

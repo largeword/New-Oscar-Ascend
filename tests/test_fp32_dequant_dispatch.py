@@ -45,7 +45,6 @@ def test_invalid_policy_or_missing_math_contract_does_not_hide_errors(fault):
 
 
 @pytest.mark.parametrize("policy", ["fp32_metadata", "native_phase"])
-@pytest.mark.parametrize("finite", [False, True])
 @pytest.mark.parametrize("n,later,capture,reader", [
     (8, False, False, "attention_cv_official_decode_out"),
     (8, True, False, "attention_cv_official_decode_q1_out"),
@@ -53,10 +52,8 @@ def test_invalid_policy_or_missing_math_contract_does_not_hide_errors(fault):
     (8192, False, False, "attention_cv_official_cluster16_out"),
     (8, False, True, "attention_cv_official_decode_out"),
 ])
-def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch, policy, finite, n, later, capture, reader):
+def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch, policy, n, later, capture, reader):
     import test_runtime
-    if finite:
-        reader = reader.replace("official_cluster", "official_finite_cluster")
     initialize = AscendRuntimeProvider.__init__
     def init(provider, selected=None):
         initialize(provider, {**selected, "oscar_dequant_policy": policy})
@@ -78,8 +75,7 @@ def test_real_forward_passes_policy_mode_to_every_reader_and_capture(monkeypatch
     monkeypatch.setattr(official_math, "rotate_inputs", inspect)
     test_runtime.test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(
         n, 1, 1, n, 16, later, True, True, True, _member_pipeline=True,
-        _c16_l1=True, _bf16_expected=reader, _aligned=True, _official=True,
-        _bundle={"experimental_cluster_finite_fastpath": finite})
+        _c16_l1=True, _bf16_expected=reader, _aligned=True, _official=True)
     assert seen == [expected]
 
 

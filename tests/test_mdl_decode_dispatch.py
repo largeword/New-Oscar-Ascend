@@ -81,9 +81,10 @@ def test_shared_candidate_reaches_actual_forward_target_first_and_later_draft(ta
 
 
 def test_unqualified_request_window_mdl_combination_is_explicit():
-    config = {f"experimental_{flag}": value for flag, value in FLAGS.items()}
-    config.update(experimental_history_reuse=True, experimental_mdl_decode=True,
-                  experimental_request_windows=True)
+    config=variant_config({},'candidate')
+    config['experimental_bf16_attention']=False  # Historical MDL contract.
+    config['experimental_aligned_math']=False
+    config['experimental_request_windows']=True
     with pytest.raises(ValueError,match="request-window MDL reader is not qualified"):
         variant_config(config,None)
     with pytest.raises(OscarReadinessError,match="request-window MDL reader is not qualified"):

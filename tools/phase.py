@@ -119,8 +119,7 @@ def _compact_should_mirror(line: str, state: dict[str, int]) -> bool:
     # #158: one host-only bridge receipt per worker may carry its native
     # Worker_TP prefix. Preserve that exact marker without mirroring INFO spam.
     if ("[oscar] MTP_DISCARD_BRIDGE " in line or "[oscar] attention_opt=" in line
-            or "[oscar] attention_aisbench " in line or "[oscar-fia] " in line
-            or "[oscar] CURRENT_FIA_QUAL " in line):
+            or "[oscar] attention_aisbench " in line):
         return True
     if "[oscar-offload] " in line:
         return True
@@ -257,13 +256,10 @@ def live_log(path: Path, *, mode: str | None = None):
 
             try:
                 while True:
-                    # Only an EOF observed after the writer's final flush is
-                    # definitive. The writer may stop during an empty read.
-                    draining = stopped.is_set()
                     chunk = reader.read(65536)
                     if chunk:
                         forward(decoder.decode(chunk))
-                    elif draining:
+                    elif stopped.is_set():
                         forward(decoder.decode(b"", final=True), final=True)
                         return
                     else:

@@ -6,6 +6,57 @@ from math import prod
 from .runtime_api import OscarReadinessError
 
 
+def init_release_zero_meta(runner, original, layers):
+    """#127/#128: OSCAR exposes physical pages, not native kernel subblocks.
+
+    Keep native zeroing for other attention layers. Its ratio expansion must
+    never run on the already-physical packed view or the exact-window slabs.
+    """
+    components = []
+    blocks = runner.kv_cache_config.num_blocks
+    for name, state in layers.items():
+        for tensor, fill in ((state.packed, 0), (state.window_key, 0),
+                             (state.window_value, 0), (state.window_tags, -1)):
+            if tensor.shape[0] != blocks:
+                raise OscarReadinessError(f"{name}: zeroing requires physical-page OSCAR views")
+            components.append((tensor, fill))
+    previous = runner.runner_only_attn_layers
+    runner.runner_only_attn_layers = set(previous) | set(layers)
+    try:
+        result = original(runner)
+    finally:
+        runner.runner_only_attn_layers = previous
+    runner._oscar_zero_components = tuple(components)
+    return result
+
+
+def zero_release_cache_blocks(runner, block_ids, original):
+    """Clear only allocated physical pages, before offload restore/forward.
+
+    #37-49/#127/#128: preserve other pages and GDN slabs; invalidate exact
+    tags on reuse. Tensor addresses stay fixed and work stays on native stream.
+    """
+    components = getattr(runner, "_oscar_zero_components", ())
+    if not components or not block_ids:
+        return original(runner, block_ids)
+    blocks = runner.kv_cache_config.num_blocks
+    if any(type(i) is not int or not 0 <= i < blocks for i in block_ids):
+        raise OscarReadinessError("OSCAR zero page ID exceeds physical pool")
+    unique_ids = tuple(dict.fromkeys(block_ids))
+    result = original(runner, block_ids)
+    # Clear each physical page via its contiguous slice instead of index_fill_
+    # on a strided multi-page KV pool view (avoids temporary device allocations
+    # and non-contiguous index_fill_ overhead/restrictions on NPU).
+    for tensor, fill in components:
+        for page_id in unique_ids:
+            page = tensor[page_id]
+            if fill == 0:
+                page.zero_()
+            else:
+                page.fill_(fill)
+    return result
+
+
 def align_hybrid_cache(platform_cls, config, backend_cls, original):
     """Budget the OSCAR padding before cache specs and scheduler pools are built."""
     from .backend import OscarAttentionBackend
@@ -95,25 +146,49 @@ def physical_copy_segments(raw, blocks, geometry):
     return segments
 
 
-def allocate_release_cache(runner, config):
+def allocate_release_cache(runner, config, provider=None):
     """Allocate v0.30's byte descriptors on the target NPU."""
     import torch
     from vllm.v1.kv_cache_interface import MambaSpec
+    from ..offload.config import allocate_aligned_bytes, offload_options, validate_transfer_config
     from .specs import OscarFullAttentionSpec
 
     if torch.device(runner.device).type != "npu":
         raise OscarReadinessError("production KV allocation requires NPU")
-    if runner.vllm_config.kv_transfer_config is not None:
-        raise OscarReadinessError("target local-hybrid cache cannot be used by a KV transfer connector")
+    transfer = runner.vllm_config.kv_transfer_config
+    options = offload_options(provider.config) if provider is not None else None
+    if transfer is not None:
+        try:
+            validate_transfer_config(transfer)
+            if options != transfer.kv_connector_extra_config:
+                raise ValueError("offload options differ from the OSCAR runtime configuration")
+        except ValueError as exc:
+            raise OscarReadinessError(f"invalid OSCAR KV transfer configuration: {exc}") from exc
+        if runner.vllm_config.num_speculative_tokens:
+            from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+            if is_conv_state_dim_first():
+                # Native get_conv_copy_spec supports an accepted-token bias
+                # only for sequence-first state. A DS suffix is noncontiguous.
+                raise OscarReadinessError("OSCAR MTP offload requires native SD convolution state layout")
+    elif options is not None:
+        raise OscarReadinessError("OSCAR offload requires its native KV transfer configuration")
     specs = runner._get_layer_kv_cache_specs(config)
     full = [spec for spec in specs.values() if isinstance(spec, OscarFullAttentionSpec)]
     if not full or not all(isinstance(spec, (MambaSpec, OscarFullAttentionSpec)) for spec in specs.values()):
         raise OscarReadinessError("target shared cache pool contains an undeclared cache spec or no FULL layer")
-    raw = shared_cache_views(config, specs, lambda n: torch.zeros(n, dtype=torch.int8, device=runner.device))
+
+    def allocate(size):
+        if transfer is not None:
+            return allocate_aligned_bytes(torch, size, runner.device)
+        return torch.zeros(size, dtype=torch.int8, device=runner.device)
+
+    raw = shared_cache_views(config, specs, allocate)
     layout = full[0].layout
     runner._oscar_physical_copy_segments = physical_copy_segments(
         raw, config.num_blocks, getattr(layout, "native", layout))
     runner.hybrid_with_attn_and_mamba = True
+    if transfer is not None:
+        provider._offload_runner = runner
     return raw
 
 
@@ -122,9 +197,22 @@ def reshape_release_states(runner, native_reshape, config, raw, *args, **kwargs)
     hybrid = runner.hybrid_with_attn_and_mamba
     runner.hybrid_with_attn_and_mamba = False
     try:
-        return native_reshape(runner, config, raw, *args, **kwargs)
+        states = native_reshape(runner, config, raw, *args, **kwargs)
     finally:
         runner.hybrid_with_attn_and_mamba = hybrid
+    if runner.vllm_config.kv_transfer_config is not None:
+        # All layer slices may share one underlying storage pointer. Verify
+        # the native conv/SSM views start in their own descriptor's slab.
+        for name, tensors in states.items():
+            owner = raw[name]
+            start = owner.data_ptr()
+            for state in tensors:
+                if state.data_ptr() != start or not state.is_contiguous():
+                    raise OscarReadinessError(f"{name}: native GDN state differs from its physical slab")
+                start += state.numel() * state.element_size()
+            if start > owner.data_ptr() + owner.numel():
+                raise OscarReadinessError(f"{name}: native GDN states exceed their physical slab")
+    return states
 
 
 def prepare_cache_block_copies(runner, scheduler_output):

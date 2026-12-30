@@ -109,14 +109,7 @@ class MemoryLedgerTests(unittest.TestCase):
         result = analyze(self.target, reference_geometry())
         fixed = result["fixed_external_allocations"]
         self.assertIsNone(fixed["variants"]["candidate"]["workspace_per_rank"])
-        explicit = analyze(self.target, reference_geometry(), cube_cores=20)
-        resolved = explicit["fixed_external_allocations"]["variants"]["candidate"]
-        self.assertEqual(resolved["token_capacity"], 16384)
-        self.assertEqual(resolved["token_capacity_source"], "explicit")
-        self.assertIsNotNone(resolved["workspace_per_rank"])
-        # Native engine resolution has no explicit token limit in this case.
-        measured_cores_only = analyze(dict(self.target, use_native_token_budget=True),
-                                      reference_geometry(), cube_cores=20)
+        measured_cores_only = analyze(self.target, reference_geometry(), cube_cores=20)
         candidate = measured_cores_only["fixed_external_allocations"]["variants"]["candidate"]
         self.assertIsNone(candidate["token_capacity"])
         self.assertIsNone(candidate["workspace_per_rank"])

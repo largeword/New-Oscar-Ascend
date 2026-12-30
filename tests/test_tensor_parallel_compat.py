@@ -59,7 +59,7 @@ def test_bad_device_placement_is_rejected_before_npu_import(devices,tp,dp):
     with pytest.raises(ValueError): target_env({'devices':devices,'tensor_parallel_size':tp,'data_parallel_size':dp},base={})
 
 
-@pytest.mark.parametrize('tp,rank', [(2,0),(2,1),(8,0),(8,1),(8,6),(8,7)])
+@pytest.mark.parametrize('tp,rank', [(1,0),(2,0),(2,1),(8,0),(8,1),(8,6),(8,7)])
 def test_runtime_keeps_per_head_tables_and_separate_draft_identity(monkeypatch,tp,rank):
     provider,name,matrices,means = setup_provider(monkeypatch,world=tp,rank=rank)
     provider.config['tensor_parallel_size'] = tp
@@ -76,14 +76,15 @@ def test_runtime_keeps_per_head_tables_and_separate_draft_identity(monkeypatch,t
 
 @pytest.mark.parametrize('current_only', [False,True])
 @pytest.mark.parametrize('strided', [False,True])
-def test_tp2_grouped_rotation_and_dense_attention_use_each_head(current_only,strided):
-    n,h,hk,d = 3,12,2,64
+@pytest.mark.parametrize("tp", [1, 2])
+def test_grouped_rotation_and_dense_attention_use_each_head(current_only,strided,tp):
+    n,h,hk,d = 3,24//tp,4//tp,64
     w = workspace(n=n,h=h,hk=hk,d=d)
     w.centered_key_bf16 = torch.empty_like(w.key_input)
     s = state(w)
-    s.rotation_k_bf16 = torch.stack([torch.eye(d).roll(1,1), -torch.eye(d).roll(3,1)]).bfloat16()
-    s.rotation_v_bf16 = torch.stack([-torch.eye(d).roll(2,1), torch.eye(d).roll(4,1)]).bfloat16()
-    s.key_mean_bf16 = torch.stack([torch.ones(d), -torch.ones(d)]).bfloat16()
+    s.rotation_k_bf16 = torch.stack([(-1)**i * torch.eye(d).roll(2*i+1,1) for i in range(hk)]).bfloat16()
+    s.rotation_v_bf16 = torch.stack([-(-1)**i * torch.eye(d).roll(2*i+2,1) for i in range(hk)]).bfloat16()
+    s.key_mean_bf16 = torch.stack([torch.full((d,), (-1)**i*(i+1)) for i in range(hk)]).bfloat16()
     generator = torch.Generator().manual_seed(713)
     q = torch.randn(n,h,d,generator=generator).bfloat16()
     k = torch.randint(-3,4,(n,hk,d),generator=generator).bfloat16()
@@ -126,23 +127,23 @@ def test_tp2_grouped_rotation_and_dense_attention_use_each_head(current_only,str
     assert reader_rotation(s).shape==(d,d)  # Reserved reader ABI, no inverse there.
 
 
-@pytest.mark.parametrize('tp,dp', [(2,1), (8,1), (4,2), (2,4), (1,8)])
-def test_install_phases_and_service_receive_same_parallel_config(monkeypatch,tmp_path,tp,dp):
+@pytest.mark.parametrize('tp', [1,2,4,8])
+def test_install_phases_and_service_receive_same_tp_config(monkeypatch,tmp_path,tp):
     from tools import install_serve
     from tools.phase import PhaseResult
     config=json.loads((install_serve.ROOT/'configs/target.json').read_text())
     model=tmp_path/'model';model.mkdir()
     (model/'config.json').write_text(json.dumps({'architectures':['Qwen3_5ForConditionalGeneration']}))
-    devices=list(reversed(range(tp*dp)))
-    config.update(model=str(model),devices=devices,tensor_parallel_size=tp,data_parallel_size=dp)
+    devices=list(range(4,4+tp))
+    config.update(model=str(model),devices=devices,tensor_parallel_size=tp)
     source=tmp_path/'target.json';source.write_text(json.dumps(config));before=source.read_bytes()
     phases=[]
     def check(path,env):
         effective=json.loads(path.read_text())
         assert effective['tensor_parallel_size']==tp and effective['devices']==devices
-        assert effective['data_parallel_size']==dp
         assert effective['rotation_variant']=='perhead_center'
         assert env['ASCEND_RT_VISIBLE_DEVICES']==','.join(map(str,devices))
+        assert env['CUDA_VISIBLE_DEVICES']==env['ASCEND_RT_VISIBLE_DEVICES']
     def run_phase(name,command,*,env,log_dir,**kwargs):
         from pathlib import Path
         check(Path(env['OSCAR_TARGET_CONFIG']),env)
@@ -159,33 +160,32 @@ def test_install_phases_and_service_receive_same_parallel_config(monkeypatch,tmp
 
 
 @pytest.mark.parametrize('tp', [1,2,4,8])
-@pytest.mark.parametrize('dp', [1,2,4,8])
-def test_candidate_install_plan_uses_configured_parallelism_and_devices(tmp_path,capsys,tp,dp):
-    from tools import install_serve, qualify_current_fia
+@pytest.mark.parametrize('offload', [False,True])
+def test_candidate_install_plan_uses_configured_tp_and_devices(tmp_path,capsys,tp,offload):
+    from tools import install_serve
     config=json.loads((install_serve.ROOT/'configs/target.json').read_text())
-    devices=list(reversed(range(tp*dp+1)))
-    config.update(devices=devices,tensor_parallel_size=tp,data_parallel_size=dp)
+    config.update(devices=list(range(tp)),tensor_parallel_size=tp)
     path=tmp_path/'target.json';path.write_text(json.dumps(config))
-    assert install_serve.main(['--plan','--config',str(path),'--variant','candidate'])==0
+    flags = [] if offload else ['--no-kv-offload']
+    assert install_serve.main(['--plan','--config',str(path),'--variant','candidate',*flags])==0
     plan=json.loads(capsys.readouterr().out)
     argv=plan['vllm_argv']
     assert argv[argv.index('--tensor-parallel-size')+1]==str(tp)
-    assert argv[argv.index('--data-parallel-size')+1]==str(dp)
-    assert plan['target_devices']==devices
-    assert qualify_current_fia._serving_cards(config)==devices[:tp*dp]
+    assert ('--kv-transfer-config' in argv) == offload
+    assert plan['target_devices']==list(range(tp))
     assert plan['runtime_selection']['rotation_variant']=='perhead_center'
 
 
-@pytest.mark.parametrize('launcher', ['deploy', 'install_serve', 'observe_serve'])
-def test_all_plans_reject_undersized_dp_placement(tmp_path, launcher):
-    from tools import deploy, install_serve, observe_serve
-    entry = {'deploy': deploy, 'install_serve': install_serve, 'observe_serve': observe_serve}[launcher]
-    config = json.loads((install_serve.ROOT / 'configs/target.json').read_text())
-    config.update(devices=list(range(7)), tensor_parallel_size=4, data_parallel_size=2)
-    path = tmp_path / 'target.json'
+@pytest.mark.parametrize("entry", ["deploy", "install_serve", "observe_serve"])
+def test_launch_plans_reject_insufficient_devices_before_build(tmp_path, entry):
+    from importlib import import_module
+    launcher = import_module("tools." + entry)
+    config = json.loads((launcher.ROOT / "configs/target.json").read_text())
+    config.update(devices=[1, 2], tensor_parallel_size=4)
+    path = tmp_path / "target.json"
     path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="TP=4, DP=2 requires at least 8"):
-        entry.main(['--plan', '--config', str(path), '--variant', 'candidate'])
+    with pytest.raises(ValueError, match="requires at least 4"):
+        launcher.main(["--plan", "--config", str(path), "--variant", "candidate"])
 
 
 def calibration_ranks(tp):
@@ -215,10 +215,10 @@ def fit_replica_samples(ranks,tp):
 
 
 def test_tp8_calibration_merges_query_grams_before_weighted_v_covariance():
-    # Same global Q/K/V forward, partitioned as TP2, TP4, or TP8. An average
+    # Same global Q/K/V forward, partitioned as TP1, TP2, TP4 or TP8. An average
     # of normalized replica V covariances does not satisfy this equality.
     reference=fit_replica_samples(calibration_ranks(4),4)
-    for tp in (2,8):
+    for tp in (1,2,8):
         fitted=fit_replica_samples(list(reversed(calibration_ranks(tp))),tp)
         for expected,actual in zip(reference,fitted):
             for key in ('rotation','eigenvalues'):
